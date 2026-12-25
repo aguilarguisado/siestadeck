@@ -3,6 +3,7 @@ import {
   type DidReceiveSettingsEvent,
   type KeyAction,
   type KeyDownEvent,
+  type SendToPluginEvent,
   SingletonAction,
   type TitleParametersDidChangeEvent,
   type WillAppearEvent,
@@ -17,12 +18,15 @@ import {
   quotaRegistry,
   type QuotaSnapshot,
 } from "@siesta/core";
+import { handleAccountDatasource } from "../piDatasources.js";
 import { drawQuotaMeter, SIESTA_PHRASES } from "./draw/quotaMeter.js";
 
 type QuotaWindow = MeterWindow;
 
 type QuotaMeterSettings = {
   window?: QuotaWindow;
+  /** The slug of the account to show; empty or absent means whichever is active. */
+  account?: string;
   autoRefresh?: boolean;
   autoRefreshMinutes?: number | string;
 };
@@ -58,9 +62,28 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
   constructor() {
     super();
     quotaRegistry.on("snapshot", (snap: QuotaSnapshot) => {
-      if (snap.slug != null) return; // only active-account snapshots
-      for (const v of this.visible.values()) void this.draw(v, snap);
+      // Tagged snapshots only: the active account's arrives twice, and the
+      // untagged copy doesn't say whose it is.
+      if (snap.slug == null) return;
+      for (const v of this.visible.values()) {
+        if (this.slugOf(v.settings) === snap.slug) void this.draw(v);
+      }
     });
+    // A swap changes whose numbers a key shows without any new numbers arriving.
+    accountsService.on("changed", () => {
+      for (const v of this.visible.values()) void this.draw(v);
+    });
+  }
+
+  private slugOf(settings: QuotaMeterSettings): string | null {
+    return settings.account || accountsService.activeSlug;
+  }
+
+  private snapshotOf(settings: QuotaMeterSettings): QuotaSnapshot | null {
+    // null rather than a slug for the plain "active account" key: it is what
+    // also finds the login of someone with no saved accounts yet.
+    if (!settings.account) return quotaRegistry.snapshotFor(null) ?? null;
+    return quotaRegistry.snapshotFor(settings.account) ?? null;
   }
 
   override async onWillAppear(ev: WillAppearEvent<QuotaMeterSettings>): Promise<void> {
@@ -68,8 +91,7 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
     const visible: Visible = { action: ev.action, settings: ev.payload.settings, descentFrame: 0, phraseIndex: 0 };
     this.visible.set(ev.action.id, visible);
     await ev.action.setTitle("");
-    const cached = quotaRegistry.snapshotFor(null);
-    await this.draw(visible, cached ?? null);
+    await this.draw(visible);
     this.applyAutoRefresh(ev.action.id, ev.payload.settings);
   }
 
@@ -90,7 +112,7 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
     if (v) v.settings = ev.payload.settings;
     await ev.action.setTitle("");
     const target: Visible = v ?? { action: ev.action, settings: ev.payload.settings, descentFrame: 0, phraseIndex: 0 };
-    await this.draw(target, quotaRegistry.snapshotFor(null) ?? null);
+    await this.draw(target);
     // Only a tracked key votes on the cadence. A settings event for a key that
     // never appeared would leave a request nothing ever releases, since
     // onWillDisappear only fires for keys that did appear.
@@ -98,8 +120,7 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
   }
 
   /**
-   * Ask the registry to keep the active account current while this key is on
-   * screen.
+   * Ask the registry to keep this key's account current while it is on screen.
    *
    * **Auto-refresh is on unless the user turned it off.** `undefined` means a
    * key that has never been opened in the Property Inspector, and a gauge that
@@ -118,7 +139,8 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
         : settings.autoRefreshMinutes;
     const minutes =
       Number.isFinite(raw) && raw && raw > 0 ? Number(raw) : DEFAULT_AUTO_REFRESH_MINUTES;
-    quotaRegistry.requestAutoRefresh(consumerId, minutes * 60_000);
+    const target = settings.account ? { slug: settings.account } : "active";
+    quotaRegistry.requestAutoRefresh(consumerId, minutes * 60_000, target);
   }
 
   override async onTitleParametersDidChange(
@@ -128,8 +150,14 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
     if (ev.payload.title) await ev.action.setTitle("");
   }
 
-  override onKeyDown(_ev: KeyDownEvent<QuotaMeterSettings>): void {
-    void this.refreshOrLogin();
+  override onKeyDown(ev: KeyDownEvent<QuotaMeterSettings>): void {
+    void this.refreshOrLogin(ev.payload.settings);
+  }
+
+  override async onSendToPlugin(
+    ev: SendToPluginEvent<{ event?: string }, QuotaMeterSettings>,
+  ): Promise<void> {
+    await handleAccountDatasource(ev);
   }
 
   /**
@@ -146,20 +174,29 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
    * a terminal for a login that had already succeeded, and nothing in that path
    * ever re-read the keychain, so the tile asked again 30 minutes later.
    */
-  private async refreshOrLogin(): Promise<void> {
-    const wasLoggedOut = quotaRegistry.snapshotFor(null)?.cooldownReason === "auth";
-    const snap = await quotaRegistry.refresh();
+  private async refreshOrLogin(settings: QuotaMeterSettings): Promise<void> {
+    const wasLoggedOut = this.snapshotOf(settings)?.cooldownReason === "auth";
+    const slug = settings.account || undefined;
+    const snap = await quotaRegistry.refresh(slug);
     if (!wasLoggedOut) return;
     if (snap?.cooldownReason !== "auth") return; // fresh creds landed — no sign-in needed
-    openTerminalWithCommand("claude auth login");
+    openTerminalWithCommand(accountsService.loginCommand(slug));
     accountsService.pollForNewLogin();
   }
 
-  private async draw(visible: Visible, snap: QuotaSnapshot | null): Promise<void> {
+  private async draw(visible: Visible): Promise<void> {
+    const snap = this.snapshotOf(visible.settings);
+    const slug = visible.settings.account;
+    const account = slug ? accountsService.get(slug) : undefined;
     const descentProgress = visible.descentFrame / SIESTA_FRAMES;
     const { svg, cooldownSeconds, resetsInSeconds, isSiesta } = drawQuotaMeter({
       snap,
       window: visible.settings.window,
+      account: account && {
+        name: account.displayName,
+        color: account.color,
+        active: accountsService.isActive(account.slug),
+      },
       phraseIndex: visible.phraseIndex,
       descentProgress,
     });
@@ -201,7 +238,7 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
     visible.tickTimer = setTimeout(() => {
       visible.tickTimer = undefined;
       onTick?.();
-      void this.draw(visible, quotaRegistry.snapshotFor(null) ?? null);
+      void this.draw(visible);
     }, delayMs);
     visible.tickTimer.unref();
   }

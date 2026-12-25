@@ -38,7 +38,7 @@ Before changing code, read the per-directory `CLAUDE.md` files — they document
 
 1. **Views are stateless renderers.** Stream Deck actions and menu bar rows alike never poll, never fetch, never read files. They subscribe to a service snapshot and re-render. All polling, file watching, network calls, rate-limiting, and caching live in `packages/core/src/`.
 2. **Services are EventEmitter singletons.** Each exports a single default instance (`accountsService`, `quotaRegistry`, `activeSessionService`). Never `new` them in actions.
-3. **`Bundler` resolution + `.js` import suffixes.** Even though sources are `.ts`, intra-repo imports use the `.js` extension (see `apps/streamdeck/src/plugin.ts:3-16`). Don't strip them.
+3. **`Bundler` resolution + `.js` import suffixes.** Even though sources are `.ts`, intra-repo imports use the `.js` extension (see `apps/streamdeck/src/plugin.ts:3-10`). Don't strip them.
 4. **`unref()` every long-lived timer** that should not keep the Node event loop alive. The plugin host shuts down cleanly only if no live timers remain.
 
 ## Pull request conventions

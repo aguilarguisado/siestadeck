@@ -6,6 +6,9 @@
   <script src="https://sdpi-components.dev/releases/v4/sdpi-components.js"></script>
 </head>
 <body>
+  <sdpi-item label="Account">
+    <sdpi-select setting="account" datasource="getAccountsIncludingActive" default=""></sdpi-select>
+  </sdpi-item>
   <sdpi-item label="Window">
     <sdpi-select setting="window" default="5h">
       <option value="5h">5-hour rolling</option>
@@ -23,7 +26,7 @@
   </sdpi-item>
   <sdpi-item label="">
     <sdpi-textfield-typography>
-      Always reports the active logged-in account. "Fable weekly" shows the model-scoped weekly limit from the usage panel. Auto-refresh is on by default: the key updates itself every 15 minutes (5-minute hard floor) and follows you across account switches. Ticks are skipped while Claude Code has been idle for 20+ minutes, and a press refreshes on demand — at most once every 5 seconds, however fast you press. Turning it off here only stops <em>this</em> key from asking; another quota key still polling keeps its own interval.
+      "Active account" follows you across account switches. Pick one account instead and the key always shows that one, with its name on it, and gets a white frame while that account is the one in use. "Fable weekly" shows the model-scoped weekly limit from the usage panel. Auto-refresh is on by default: the key updates itself every 15 minutes (5-minute hard floor). Ticks are skipped while Claude Code has been idle for 20+ minutes, and a press refreshes on demand — at most once every 5 seconds, however fast you press. Turning it off here only stops <em>this</em> key from asking; another quota key still polling keeps its own interval.
     </sdpi-textfield-typography>
   </sdpi-item>
 </body>

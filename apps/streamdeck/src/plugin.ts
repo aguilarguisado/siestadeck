@@ -1,6 +1,7 @@
 import streamDeck from "@elgato/streamdeck";
 
 import { ActiveModel } from "./actions/activeModel.js";
+import { AllAccounts } from "./actions/allAccounts.js";
 import { ExtraUsage } from "./actions/extraUsage.js";
 import { LoginLogout } from "./actions/loginLogout.js";
 import { QuotaMeter } from "./actions/quotaMeter.js";
@@ -31,17 +32,23 @@ process.on("uncaughtException", (err) => {
 });
 
 streamDeck.actions.registerAction(new QuotaMeter());
+streamDeck.actions.registerAction(new AllAccounts());
 streamDeck.actions.registerAction(new ExtraUsage());
 streamDeck.actions.registerAction(new ActiveModel());
 streamDeck.actions.registerAction(new SwitchAccount());
 streamDeck.actions.registerAction(new LoginLogout());
+
+// "--" and not 0% for a window the API left out: they are different facts, and
+// logging both as zero makes a missing window look like an unused one.
+const percent = (win: { utilization: number } | null): string =>
+  win ? `${Math.round(win.utilization * 100)}%` : "--";
 
 quotaRegistry.on("snapshot", (snap) => {
   const tag = snap.slug ?? "active";
   if (snap.error) streamDeck.logger.warn(`quota[${tag}]: ${snap.error}`);
   else
     streamDeck.logger.info(
-      `quota[${tag}]: 5h=${Math.round((snap.fiveHour?.utilization ?? 0) * 100)}% 7d=${Math.round((snap.sevenDay?.utilization ?? 0) * 100)}%`,
+      `quota[${tag}]: 5h=${percent(snap.fiveHour)} 7d=${percent(snap.sevenDay)}`,
     );
 });
 

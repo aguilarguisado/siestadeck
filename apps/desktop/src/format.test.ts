@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { UNKNOWN, formatPercent, formatResetsIn, formatWait } from "./format.js";
+import { formatPercent, formatResetsIn, formatWait, formatWindow, UNKNOWN } from "./format.js";
 
 const NOW = new Date("2026-09-17T12:00:00Z");
 const inSeconds = (s: number) => new Date(NOW.getTime() + s * 1000);
@@ -81,5 +81,16 @@ describe("formatWait", () => {
 
   it("drops a zero seconds component", () => {
     expect(formatWait(inSeconds(600), NOW)).toBe("10m");
+  });
+});
+
+describe("formatWindow", () => {
+  const now = new Date("2026-09-17T12:00:00Z");
+
+  it("puts the reset in brackets, and drops them when there is none", () => {
+    const win = { utilization: 0.18, resetsAt: new Date("2026-09-17T13:15:00Z") };
+    expect(formatWindow("5h", win, now)).toBe("5h 18% (1h 15m)");
+    expect(formatWindow("5h", { ...win, resetsAt: null }, now)).toBe("5h 18%");
+    expect(formatWindow("5h", null, now)).toBe("");
   });
 });

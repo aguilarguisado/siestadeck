@@ -17,13 +17,20 @@
 
 import path from "node:path";
 
-import { app, Menu, nativeImage, powerMonitor, Tray } from "electron";
+import { app, dialog, Menu, nativeImage, powerMonitor, Tray } from "electron";
 import type { MenuItemConstructorOptions, NativeImage } from "electron";
-import { accountsService, openTerminalWithCommand, pickNextSlug, quotaRegistry, setLogger } from "@siesta/core";
+import { accountsService, openTerminalWithCommand, quotaRegistry, setLogger } from "@siesta/core";
 import type { QuotaSnapshot } from "@siesta/core";
 
 import { formatPercent } from "./format.js";
-import { buildMenuModel, rowKey, type MenuActionId, type MenuModel } from "./menuModel.js";
+import {
+  buildMenuModel,
+  namedRows,
+  supportsSubtitles,
+  type MenuAction,
+  type MenuModel,
+  type MenuRow,
+} from "./menuModel.js";
 
 const log = {
   info: (m: string) => console.info(`siesta: ${m}`),
@@ -57,9 +64,9 @@ process.on("uncaughtException", (err) => log.error(`uncaught exception: ${String
 const AUTO_REFRESH_MS = 15 * 60_000;
 
 /**
- * There is one status item, so one consumer id is the whole refcount. The
- * registry re-points this at whichever account is active, so nothing here has
- * to re-arm on a swap.
+ * There is one status item, so one consumer id is the whole refcount. It asks
+ * for every account, since the menu shows them side by side; the registry keeps
+ * up with accounts coming and going, so nothing here has to re-arm.
  */
 const AUTO_REFRESH_CONSUMER = "menubar";
 
@@ -69,24 +76,27 @@ const OPEN_MENU_FLAG = "--open-menu";
 // Module scope: a Tray that goes out of scope can be garbage collected and take
 // the status item with it.
 let tray: Tray | undefined;
-// Retained while popped up, for the same reason, and so a refresh that lands
-// while the menu is open can write into it. Cleared when it closes.
+// Held for the same reason, until the next one replaces it.
 let visibleMenu: Menu | undefined;
+let opening = false;
 let lastTitle = "";
+
+const SUBTITLES = supportsSubtitles(process.getSystemVersion());
 
 function currentModel(): MenuModel {
   return buildMenuModel({
-    snapshot: quotaRegistry.snapshotFor(null),
     accounts: accountsService.list(),
     activeSlug: accountsService.activeSlug,
+    snapshotFor: (slug) => quotaRegistry.snapshotFor(slug),
     now: new Date(),
+    subtitles: SUBTITLES,
   });
 }
 
 function renderTray(): void {
   const { trayTitle } = currentModel();
-  // The same no-op suppression the services use on their own snapshots — and
-  // load-bearing here, because "snapshot" fires twice for the active account.
+  // The same no-op suppression the services use on their own snapshots: this runs
+  // for every account's numbers, and the title only shows one of them.
   if (trayTitle === lastTitle) return;
   lastTitle = trayTitle;
   // monospacedDigit stops the status item from shifting width as digits change.
@@ -96,90 +106,67 @@ function renderTray(): void {
   tray?.setTitle(trayTitle, { fontType: "monospacedDigit" });
 }
 
-function toTemplate(model: MenuModel): MenuItemConstructorOptions[] {
-  return model.rows.map((row) => {
-    if (row.kind === "separator") return { type: "separator" };
-    // id is what refreshOpenMenu() addresses the row by later.
-    // Disabled is macOS's only vocabulary for "a readout, not a button".
-    if (row.kind === "info") return { id: rowKey(row), label: row.label, enabled: false };
-    return {
-      id: rowKey(row),
-      label: row.label,
-      enabled: row.enabled,
-      click: () => void onAction(row.id),
-    };
+function toTemplate(rows: readonly MenuRow[]): MenuItemConstructorOptions[] {
+  return rows.map((row): MenuItemConstructorOptions => {
+    switch (row.kind) {
+      case "separator":
+        return { type: "separator" };
+      case "info":
+        // Disabled is macOS's only vocabulary for "a readout, not a button".
+        return { label: row.label, enabled: false };
+      case "account":
+        return {
+          type: "checkbox",
+          label: row.label,
+          sublabel: row.detail,
+          checked: row.checked,
+          click: () => onClick(row.id),
+        };
+      case "action":
+        return { label: row.label, click: () => onClick(row.id) };
+    }
   });
 }
 
 /**
- * Write the current numbers into the menu the user is looking at right now.
- *
- * Opening the menu fires a refresh that lands a few hundred milliseconds later,
- * and `MenuItem.label` / `.enabled` are documented as settable after the menu
- * is built — macOS re-lays out an open NSMenu when an item's title changes. So
- * the percentages fill in while the menu is open instead of being right only on
- * the next open.
- *
- * A row whose id is missing from the open menu is skipped: the shape changed
- * under us (a refresh that comes back 401 replaces three window rows with one
- * "Signed out" prompt), and there is nothing to write into. That open menu
- * keeps the numbers it was built with; the next one is built correctly.
+ * Look the row up again rather than closing over the one the menu was built
+ * with: the account under the cursor may have turned out to be signed out since,
+ * and its label already says that a click signs in.
  */
-function refreshOpenMenu(): void {
-  const menu = visibleMenu;
-  if (!menu) return;
-  for (const row of currentModel().rows) {
-    const key = rowKey(row);
-    if (key == null || row.kind === "separator") continue;
-    const item = menu.getMenuItemById(key);
-    if (!item) continue;
-    item.label = row.label;
-    if (row.kind === "action") item.enabled = row.enabled;
-  }
+function onClick(id: string): void {
+  const row = namedRows(currentModel().rows).find((r) => r.id === id);
+  if (!row || !("action" in row) || !row.action) return;
+  const action = row.action;
+  perform(action).catch((err) => {
+    log.error(`${action.type} failed: ${String(err)}`);
+    void sayItFailed(err);
+  });
 }
 
-async function onAction(id: MenuActionId): Promise<void> {
-  switch (id) {
+async function perform(action: MenuAction): Promise<void> {
+  switch (action.type) {
     case "swap":
-      return swapToNextAccount();
+      // No banner. The Stream Deck plugin already raises one on "swapped", and
+      // core keeps that decision host-side precisely so one swap does not
+      // produce two notifications with both apps running. The user clicked the
+      // row, so they know; the tick has moved the next time it opens.
+      return accountsService.swap(action.slug);
     case "login":
-      return signIn();
+      // There is no callback from the flow, so the service polls the keychain
+      // every 2s for up to 3 minutes and adopts whatever lands.
+      openTerminalWithCommand(accountsService.loginCommand(action.slug));
+      accountsService.pollForNewLogin();
+      return;
     case "quit":
       app.quit();
-      return;
   }
 }
 
-async function swapToNextAccount(): Promise<void> {
-  // Round-robin over every saved account in stable order, the same sequence the
-  // Stream Deck's Switch Account key walks. null means the click is a no-op, in
-  // which case the row was already disabled — this is the belt to that braces.
-  const target = pickNextSlug(accountsService.list(), accountsService.activeSlug);
-  if (!target) return;
-  try {
-    await accountsService.swap(target);
-    // No banner. The Stream Deck plugin already raises one on "swapped", and
-    // core keeps that decision host-side precisely so one swap does not produce
-    // two notifications with both apps running. The user clicked the row, so
-    // they know; the row shows the new name the next time it opens.
-  } catch (err) {
-    // swap() can throw after it has already written credentials and emitted
-    // "changed", so this is "the swap may be half-done", not "nothing happened".
-    log.error(`swap to ${target} failed: ${String(err)}`);
-  }
-}
-
-function signIn(): void {
-  // Unconditional, like the plugin's dedicated Login action: this row exists to
-  // run the OAuth flow, whether that is recovering a lost login or adding a
-  // second account. (The quota tile's press has to try refresh() first because
-  // there the same button means both things. Here, opening the menu has already
-  // fired a refresh, so a stale auth backoff clears on its own.)
-  //
-  // There is no callback from the flow, so the service polls the keychain every
-  // 2s for up to 3 minutes and adopts whatever lands.
-  openTerminalWithCommand("claude auth login");
-  accountsService.pollForNewLogin();
+/** With no window of its own, the app has to come forward or an alert opens behind everything. */
+async function sayItFailed(err: unknown): Promise<void> {
+  app.focus({ steal: true });
+  const detail = err instanceof Error ? err.message : String(err);
+  await dialog.showMessageBox({ type: "error", message: "That didn't work", detail, buttons: ["OK"] });
 }
 
 function syncRegistryFromDisk(reason: string): Promise<void> {
@@ -197,24 +184,40 @@ function syncRegistryFromDisk(reason: string): Promise<void> {
   );
 }
 
+/** Numbers older than this are worth a short wait before showing them. */
+const FRESH_ENOUGH_MS = 60_000;
+
+/** And this is as long as a click is made to wait. A normal answer takes a fraction of it. */
+const MAX_WAIT_MS = 1_500;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Show the menu, with numbers from now rather than from the last poll.
+ *
+ * The fetch comes first because a menu can't be corrected once it is up.
+ * Electron documents a menu item's label as settable at any time, but on macOS
+ * (44.4.1, macOS 27) the open NSMenu keeps what it was built with — label,
+ * sublabel and tick alike. This app used to open at once and write the answer in
+ * when it landed; it never showed, and every menu was one open out of date.
+ *
+ * So: at once when everything is fresh, otherwise when the answers arrive or
+ * time runs out, with whatever is known by then.
+ */
 async function openMenu(): Promise<void> {
-  await syncRegistryFromDisk("the menu was closed");
-
-  const menu = Menu.buildFromTemplate(toTemplate(currentModel()));
-  // Stop addressing a menu that is gone. Without this, a snapshot arriving
-  // after the menu closed would write labels into a dead NSMenu.
-  menu.once("menu-will-close", () => {
-    if (visibleMenu === menu) visibleMenu = undefined;
-  });
-  visibleMenu = menu;
-  tray?.popUpContextMenu(menu);
-
-  // Network, so never awaited before the menu is shown — the click has to feel
-  // instant. When it lands, the snapshot handler repaints the title and writes
-  // the new numbers into the open menu. The service's own 5s floor coalesces an
-  // impatient user opening and closing the menu, which is also why this app has
-  // no Refresh row: this *is* the refresh.
-  void quotaRegistry.refresh();
+  if (opening) return; // a second click while the first is still fetching
+  opening = true;
+  try {
+    await syncRegistryFromDisk("the menu was closed");
+    const wait = quotaRegistry.hasStale(FRESH_ENOUGH_MS);
+    // This is also why the app has no Refresh row: opening it *is* the refresh.
+    const refreshed = quotaRegistry.refreshAll();
+    if (wait) await Promise.race([refreshed, sleep(MAX_WAIT_MS)]);
+    visibleMenu = Menu.buildFromTemplate(toTemplate(currentModel().rows));
+    tray?.popUpContextMenu(visibleMenu);
+  } finally {
+    opening = false;
+  }
 }
 
 function trayImage(): NativeImage {
@@ -274,25 +277,22 @@ async function start(): Promise<void> {
   accountsService.on("changed", renderTray);
   quotaRegistry.on("snapshot", (snap: QuotaSnapshot) => {
     // "snapshot" is emitted twice for the active account — once tagged with its
-    // slug, once aliased to null. Keep the alias and drop the rest: this app
-    // only ever shows the active account.
-    if (snap.slug != null) return;
-    if (snap.error) log.warn(`quota: ${snap.error}`);
-    else log.info(`quota: 5h=${formatPercent(snap.fiveHour?.utilization)} 7d=${formatPercent(snap.sevenDay?.utilization)}`);
+    // slug, once aliased to null. Every account has a row here, so the tagged one
+    // is the one to keep: it says whose numbers they are.
+    if (snap.slug == null) return;
+    if (snap.error) log.warn(`quota[${snap.slug}]: ${snap.error}`);
+    else log.info(`quota[${snap.slug}]: 5h=${formatPercent(snap.fiveHour?.utilization)} 7d=${formatPercent(snap.sevenDay?.utilization)}`);
     renderTray();
-    refreshOpenMenu();
   });
 
-  // One request for the whole app, and the registry keeps it pointed at the
-  // active account across swaps — hence no re-arming on "changed" here.
-  quotaRegistry.requestAutoRefresh(AUTO_REFRESH_CONSUMER, AUTO_REFRESH_MS);
+  // One request for the whole app. It fetches straight away, having nothing to
+  // show yet, so there is no refresh to fire here.
+  quotaRegistry.requestAutoRefresh(AUTO_REFRESH_CONSUMER, AUTO_REFRESH_MS, "all");
   renderTray();
   log.info(`ready — ${accountsService.list().length} account(s), active ${accountsService.activeSlug ?? "none"}`);
   // The Desktop launcher passes this. Whoever just double-clicked an icon is
   // looking at the middle of the screen, not at a new glyph in the menu bar.
-  // Opening the menu refreshes, so it stands in for the refresh below.
   if (process.argv.includes(OPEN_MENU_FLAG)) void openMenu();
-  else void quotaRegistry.refresh();
 }
 
 // A menu bar app has to be a singleton. A second copy is not a second window

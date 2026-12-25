@@ -11,6 +11,7 @@ const ASSETS = "assets/icons";
 
 const ACTIONS = [
   "quota-meter",
+  "all-accounts",
   "extra-usage",
   "active-model",
   "switch-account",

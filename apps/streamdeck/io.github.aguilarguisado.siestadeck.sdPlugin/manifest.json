@@ -32,7 +32,7 @@
       "Name": "Quota Meter",
       "UUID": "io.github.aguilarguisado.siestadeck.quota-meter",
       "Icon": "imgs/actions/quota-meter/icon",
-      "Tooltip": "Live 5h, 7d, or Fable weekly Claude Max quota percentage.",
+      "Tooltip": "Live 5h, 7d, or Fable weekly Claude Max quota percentage, for the active account or any other.",
       "PropertyInspectorPath": "pi/quotaMeter.html",
       "Controllers": [
         "Keypad"
@@ -43,6 +43,21 @@
           "TitleAlignment": "middle",
           "FontSize": 10,
           "FontStyle": "Bold"
+        }
+      ]
+    },
+    {
+      "Name": "All Accounts",
+      "UUID": "io.github.aguilarguisado.siestadeck.all-accounts",
+      "Icon": "imgs/actions/all-accounts/icon",
+      "Tooltip": "The quota of every saved account, side by side on one key.",
+      "PropertyInspectorPath": "pi/allAccounts.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/actions/all-accounts/key"
         }
       ]
     },

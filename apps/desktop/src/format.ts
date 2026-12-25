@@ -70,3 +70,19 @@ export function formatWait(until: Date | null | undefined, now: Date): string {
   const seconds = total % MINUTE;
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
 }
+
+/**
+ * One quota window, short enough for three of them to share a line:
+ * "5h 18% (1h 15m)". The time in brackets is until it resets, and is left out
+ * when there isn't one to give. "" for a window the account doesn't have.
+ */
+export function formatWindow(
+  name: string,
+  win: { utilization: number; resetsAt: Date | null } | null | undefined,
+  now: Date,
+): string {
+  if (win == null) return "";
+  const resets = formatResetsIn(win.resetsAt, now);
+  const reading = `${name} ${formatPercent(win.utilization)}`;
+  return resets ? `${reading} (${resets})` : reading;
+}

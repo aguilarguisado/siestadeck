@@ -25,11 +25,37 @@ export type { QuotaSnapshot, QuotaWindowSnapshot } from "./quotaPolicy.js";
 
 const ENDPOINT = "https://api.anthropic.com/api/oauth/usage";
 
+/** A request that never comes back would leave its account "in flight" for good. */
+const USAGE_TIMEOUT_MS = 20_000;
+
+/**
+ * Space between background fetches for different accounts, so polling several of
+ * them does not mean asking for all of them in the same instant.
+ */
+const STAGGER_MS = 2_000;
+
+/** How fresh an account nobody is using has to be for `refreshAll` to leave it be. */
+const BACKGROUND_FRESH_MS = 60_000;
+
+/**
+ * Which accounts a view wants kept current.
+ *
+ * `"active"` is whoever Claude Code is signed in to, resolved again on every
+ * account change, so the request follows a swap. `slug` and `slugs` name accounts outright, whether or
+ * not they are in use.
+ */
+export type AutoTarget =
+  | "active"
+  | "all"
+  | { slug: string }
+  | { slugs: readonly string[] };
+
 type TokenSource = () => Promise<string>;
 
 async function fetchUsage(token: string): Promise<UsageResponse | { status: number; retryAfter?: number }> {
   const res = await fetch(ENDPOINT, {
     headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20" },
+    signal: AbortSignal.timeout(USAGE_TIMEOUT_MS),
   });
   if (res.status === 429) {
     return { status: 429, retryAfter: Number(res.headers.get("retry-after")) * 1000 };
@@ -69,8 +95,8 @@ type AccountState = {
  *
  * Policy:
  *  - **Nothing polls until a view asks.** `requestAutoRefresh(id, ms)` is how a
- *    view says "keep the active account current while I'm on screen";
- *    `releaseAutoRefresh(id)` withdraws it, and the last withdrawal stops the
+ *    view says "keep this current while I'm on screen" — the active account by
+ *    default, or any other `AutoTarget`; `releaseAutoRefresh(id)` withdraws it, and the last withdrawal stops the
  *    polling. Hosts default it on — a readout that is only right just after you
  *    press it isn't a readout — but the service itself starts silent.
  *  - **Per-account 5s floor.** Two refresh calls within 5s for the same
@@ -91,17 +117,11 @@ export class QuotaRegistry extends EventEmitter {
   private accounts = new Map<string, AccountState>();
 
   /**
-   * Cadence, in ms, requested per live view — see `requestAutoRefresh`. The
-   * tightest one wins, and an empty map means nothing polls.
+   * What each live view asked for — see `requestAutoRefresh`. An account polls at
+   * the tightest cadence of the requests that cover it, and one that no request
+   * covers does not poll.
    */
-  private autoRequests = new Map<string, number>();
-
-  /**
-   * The slug those requests are currently armed on, so a swap can stand the old
-   * account's timer down. Not derivable from `accountsService.activeSlug`: by
-   * the time we hear about a swap, that getter already returns the new account.
-   */
-  private autoArmedSlug: string | null = null;
+  private autoRequests = new Map<string, { intervalMs: number; target: AutoTarget }>();
 
   /**
    * Set by `suspendAuto()`. Checked by every arming path, so a request or an
@@ -159,17 +179,18 @@ export class QuotaRegistry extends EventEmitter {
       // sync() alone would leave the stale 30-min auth backoff in place and the
       // tile stuck on "LOG IN". Clear *auth* backoffs (never a real 429) and
       // refresh so the gauge returns within a couple of seconds.
-      let recovered = false;
-      for (const s of this.accounts.values()) {
-        if (s.backoffReason === "auth") {
-          // resetAttempt: without it the refresh below lands inside the 5s
-          // coalesce window and the tile stays on LOG IN after a good re-login.
-          this.clearBackoff(s, { resetAttempt: true });
-          recovered = true;
-        }
-      }
+      //
+      // Only for the account in use. Every swap emits "changed", so doing this
+      // for the rest would send a signed-out account back to Anthropic each
+      // time; refresh() on its own re-reads their credential and lets go of the
+      // backoff only if it is a different one.
+      const lapsed = [...this.accounts.values()].filter((s) => s.backoffReason === "auth");
+      const active = lapsed.find((s) => s.slug === accountsService.activeSlug);
+      // resetAttempt: without it the refresh below lands inside the 5s coalesce
+      // window and the tile stays on LOG IN after a good re-login.
+      if (active) this.clearBackoff(active, { resetAttempt: true });
       this.sync();
-      if (recovered) void this.refresh();
+      for (const s of lapsed) void this.refresh(s.slug);
     });
     accountsService.on("swapped", (slug: string) => {
       // Move the polling to the account that is now active before anything
@@ -188,7 +209,6 @@ export class QuotaRegistry extends EventEmitter {
     for (const s of this.accounts.values()) this.disarmAuto(s);
     this.accounts.clear();
     this.autoRequests.clear();
-    this.autoArmedSlug = null;
   }
 
   /**
@@ -281,6 +301,44 @@ export class QuotaRegistry extends EventEmitter {
   }
 
   /**
+   * Bring every account up to date, for a host that shows them side by side:
+   * the account in use always, the others only when what we have is more than a
+   * minute old. Nobody is spending an account that isn't signed in anywhere, so
+   * its numbers barely move, and a menu opened five times in a row should not
+   * cost five requests for each.
+   *
+   * All at once, unlike the background polling, because someone is waiting to
+   * read the answer. Each result is published as it lands; the promise settles
+   * when the last one has.
+   */
+  async refreshAll(): Promise<void> {
+    const due = accountsService
+      .list()
+      .map((a) => a.slug)
+      .filter((slug) => accountsService.isActive(slug) || this.isStale(slug, BACKGROUND_FRESH_MS));
+    await Promise.all(due.map((slug) => this.refresh(slug)));
+  }
+
+  /**
+   * Whether any account's numbers are missing, came from a failed request, or
+   * are older than `maxAgeMs` — for a host deciding if they are worth showing
+   * as they are.
+   */
+  hasStale(maxAgeMs: number): boolean {
+    return accountsService.list().some((a) => this.isStale(a.slug, maxAgeMs));
+  }
+
+  private isStale(slug: string, maxAgeMs: number): boolean {
+    const latest = this.accounts.get(slug)?.latest;
+    if (latest?.error) return true;
+    return isSnapshotStale({
+      now: Date.now(),
+      fetchedAt: latest?.fetchedAt.getTime(),
+      intervalMs: maxAgeMs,
+    });
+  }
+
+  /**
    * The account's current token, but only when an in-force auth backoff no
    * longer describes it — the credential on file has changed since the failure.
    * Clears the backoff as a side effect and hands the token back so the caller
@@ -354,25 +412,26 @@ export class QuotaRegistry extends EventEmitter {
   }
 
   /**
-   * Keep the **active** account polled every `intervalMs` while `consumerId` is
-   * on screen. Reference-counted like `activeSessionService.acquire()`: call it
-   * from the moment a view appears, `releaseAutoRefresh` when it goes away, and
-   * the last release stops the polling.
+   * Keep `target` polled every `intervalMs` while `consumerId` is on screen.
+   * Reference-counted like `activeSessionService.acquire()`: call it from the
+   * moment a view appears, `releaseAutoRefresh` when it goes away, and the last
+   * release stops the polling. Asking again under the same id replaces the
+   * earlier request.
    *
    * Two things this buys over arming a timer per view:
    *
-   * 1. **It follows the account.** The registry re-arms on every `"changed"`
-   *    and `"swapped"`, so the timer polls whoever is active now. A host that
-   *    armed a slug directly kept polling the account the user swapped away
-   *    from, and every host had to re-arm by hand to work around it.
+   * 1. **It follows the account.** Targets are resolved again on every
+   *    `"changed"` and `"swapped"`, so `"active"` polls whoever is active now. A
+   *    host that armed a slug directly kept polling the account the user swapped
+   *    away from, and every host had to re-arm by hand to work around it.
    * 2. **One view cannot silence another.** The tightest surviving request wins
    *    (`resolveAutoInterval`), so turning auto-refresh off on one key stops
    *    that key asking — not the polling that a second key still wants.
    *
    * `intervalMs` is clamped to the 5-minute floor; 0 is the same as releasing.
    */
-  requestAutoRefresh(consumerId: string, intervalMs: number): void {
-    if (intervalMs > 0) this.autoRequests.set(consumerId, intervalMs);
+  requestAutoRefresh(consumerId: string, intervalMs: number, target: AutoTarget = "active"): void {
+    if (intervalMs > 0) this.autoRequests.set(consumerId, { intervalMs, target });
     else this.autoRequests.delete(consumerId);
     this.applyAutoRequests();
   }
@@ -383,8 +442,18 @@ export class QuotaRegistry extends EventEmitter {
     this.applyAutoRequests();
   }
 
+  /** The accounts `target` means right now. */
+  private slugsFor(target: AutoTarget): string[] {
+    if (target === "active") return accountsService.activeSlug == null ? [] : [accountsService.activeSlug];
+    if (target === "all") return accountsService.list().map((a) => a.slug);
+    if ("slug" in target) return [target.slug];
+    return [...target.slugs];
+  }
+
   /**
-   * Point the requested cadence at whichever account is active now.
+   * Give every account the cadence the live requests add up to, and stand down
+   * the ones nothing is asking for any more — which is how a swap stops the
+   * polling of the account the user just left.
    *
    * Idempotent on purpose — it runs on every account change, and re-arming a
    * timer that is already running at the right cadence would push the next tick
@@ -392,25 +461,32 @@ export class QuotaRegistry extends EventEmitter {
    * would never poll at all.
    */
   private applyAutoRequests(): void {
-    const interval = resolveAutoInterval(this.autoRequests.values());
-    const target = interval > 0 ? accountsService.activeSlug : null;
-    if (this.autoArmedSlug && this.autoArmedSlug !== target) {
-      const previous = this.accounts.get(this.autoArmedSlug);
-      if (previous) this.disarmAuto(previous);
+    const asked = new Map<string, number[]>();
+    for (const { intervalMs, target } of this.autoRequests.values()) {
+      for (const slug of this.slugsFor(target)) {
+        asked.set(slug, [...(asked.get(slug) ?? []), intervalMs]);
+      }
     }
-    this.autoArmedSlug = target;
-    if (!target) return;
-    const state = this.accounts.get(target);
-    if (!state) {
-      // The account exists in the registry but not here yet; sync() will call
-      // us again once it does. Forget the slug so that call re-arms.
-      this.autoArmedSlug = null;
-      return;
+    const armed: AccountState[] = [];
+    // A slug with no state here yet is skipped: the account is in the registry
+    // but sync() has not reached it, and sync() ends by calling us again.
+    for (const state of this.accounts.values()) {
+      const interval = resolveAutoInterval(asked.get(state.slug) ?? []);
+      if (interval === 0) {
+        if (state.autoIntervalMs > 0) this.disarmAuto(state);
+        continue;
+      }
+      if (state.autoIntervalMs === interval && state.autoTimer) continue;
+      state.autoIntervalMs = interval;
+      this.armAutoTimer(state);
+      armed.push(state);
     }
-    if (state.autoIntervalMs === interval && state.autoTimer) return;
-    state.autoIntervalMs = interval;
-    this.armAutoTimer(state);
-    this.primeNow(state);
+    void this.primeEach(armed);
+  }
+
+  /** `primeNow` one account at a time, so a cold start is not a burst of requests. */
+  private async primeEach(states: AccountState[]): Promise<void> {
+    for (const state of states) await this.primeNow(state);
   }
 
   /**
@@ -425,14 +501,16 @@ export class QuotaRegistry extends EventEmitter {
    *
    * A cold start (no snapshot at all) deliberately skips the idle gate: a view
    * appearing is a person launching an app or plugging in a deck, and one
-   * request per process is a fair price for having a number to show them. Once
-   * something is on screen the gate applies again, so a machine nobody is coding
-   * on still goes quiet.
+   * request per account and process is a fair price for having a number to show
+   * them. Once something is on screen the gate applies again, so a machine nobody
+   * is coding on still goes quiet.
    */
-  private primeNow(state: AccountState): void {
+  private async primeNow(state: AccountState): Promise<void> {
+    // Re-checked per account rather than once for the batch: by the time its turn
+    // comes the account may be gone, or nobody asking for it.
     if (this.suspended || !state.autoIntervalMs) return;
     if (state.latest == null) {
-      void this.refresh(state.slug);
+      await this.refresh(state.slug);
       return;
     }
     const stale = isSnapshotStale({
@@ -440,7 +518,14 @@ export class QuotaRegistry extends EventEmitter {
       fetchedAt: state.latest.fetchedAt.getTime(),
       intervalMs: state.autoIntervalMs,
     });
-    if (stale) void this.autoTick(state);
+    if (stale) await this.autoTick(state);
+  }
+
+  /** How long `state` should hang back so as not to land on top of the others. */
+  private stagger(pending: (other: AccountState) => boolean, state: AccountState): number {
+    let ahead = 0;
+    for (const other of this.accounts.values()) if (other !== state && pending(other)) ahead++;
+    return ahead * STAGGER_MS;
   }
 
   private armAutoTimer(state: AccountState): void {
@@ -453,7 +538,9 @@ export class QuotaRegistry extends EventEmitter {
       state.autoTimer = setTimeout(() => void tick(), interval);
       state.autoTimer.unref();
     };
-    state.autoTimer = setTimeout(() => void tick(), interval);
+    // Only the first tick is offset; every later one keeps the distance.
+    const offset = this.stagger((other) => other.autoTimer != null, state);
+    state.autoTimer = setTimeout(() => void tick(), interval + offset);
     state.autoTimer.unref();
   }
 
@@ -568,7 +655,7 @@ export class QuotaRegistry extends EventEmitter {
       // mid-interval: this tick is the interval's new starting point.
       this.armAutoTimer(state);
       void this.autoTick(state);
-    }, CATCHUP_DELAY_MS);
+    }, CATCHUP_DELAY_MS + this.stagger((other) => other.catchUpTimer != null, state));
     state.catchUpTimer.unref();
   }
 
@@ -579,9 +666,6 @@ export class QuotaRegistry extends EventEmitter {
       if (!wanted.has(slug)) {
         this.disarmAuto(state);
         this.accounts.delete(slug);
-        // Removed out from under the poller: forget it, so the re-arm at the
-        // end of this method treats the new active account as a fresh target.
-        if (this.autoArmedSlug === slug) this.autoArmedSlug = null;
       }
     }
     for (const acct of accounts) {

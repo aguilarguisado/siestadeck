@@ -84,6 +84,7 @@ export default defineConfig({
         "apps/streamdeck/src/plugin.ts",
         "apps/streamdeck/src/render/rasterize.ts",
         "apps/streamdeck/src/actions/quotaMeter.ts",
+        "apps/streamdeck/src/actions/allAccounts.ts",
         "apps/streamdeck/src/actions/extraUsage.ts",
         "apps/streamdeck/src/actions/activeModel.ts",
         "apps/streamdeck/src/actions/switchAccount.ts",

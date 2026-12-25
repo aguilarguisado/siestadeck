@@ -1,7 +1,7 @@
 # apps/desktop/ — @siesta/desktop: the macOS menu bar app
 
 The Stream Deck plugin's readout for people without a Stream Deck: live 5h utilisation beside
-the clock, and a menu with the 7d and Fable windows, a one-click account swap, and login.
+the clock, and a menu with every account's quota, a one-click swap, and login.
 **macOS only** — core and the plugin stay cross-platform, this app does not, so there are no
 `isMac`/`isWindows` branches in here.
 
@@ -14,31 +14,32 @@ the account registry. The copy that finds the lock taken makes the running one o
 
 ## Menu rows say what they do
 
-Where you are and where a click would take you are two separate rows: a greyed
-`Account: <name>` status line, then an enabled `Switch to <next name>`. They were one row at
-first, and it did not read as a button — a noun phrase directly under three other noun
-phrases that genuinely are labels. If you add a row here, check it survives that test.
+One clickable row per account: its name, its quota underneath, and a tick on the one
+Claude Code is signed in to. A click swaps to it, or signs in when its login has expired — and then
+the row says so, because a click has to do what the row reads as. The ticked row does nothing.
+If you add a row, check a stranger could tell whether it is a button.
 
-**There is no Refresh row, and re-adding one would be a regression.** Opening the menu fires
-`quotaRegistry.refresh()`, the result is written into the menu while it is open, and a timer
-keeps it current between opens. A Refresh button could therefore only ever repeat what the
-click that opened the menu already did — and the 5s floor in core would swallow it anyway,
-so it would read as broken.
+- **A window the API leaves out is left out of the row** (`formatWindow` returns `""`). The 5h
+  window does go missing, for weeks at a time; `5h —` on every line reads as a fault in the app.
+- **The title is the active account**, 5h if there is one, otherwise `7d N%` with its label,
+  so the two can't be mistaken for each other.
+- **`subtitles` picks the layout**: sublabels need macOS 14.4, and older versions get one line.
+- **Opening the menu is the refresh**, which is why there is no Refresh row.
 
-## Updating a menu that is already on screen
+## A menu can't be corrected once it is on screen
 
-The refresh fired by opening the menu lands a few hundred milliseconds *after* macOS has put
-the menu on screen, so `refreshOpenMenu()` in `main.ts` writes the new labels into the live
-`NSMenu` — `MenuItem.label` and `.enabled` are documented as settable after
-`buildFromTemplate`, and macOS re-lays out an open menu when a title changes.
+`openMenu()` fetches **first** (`refreshAll()`, 1.5 s at most, no wait at all when everything is
+under a minute old) and builds the menu afterwards. Electron documents `MenuItem.label` as
+settable at any time, but on macOS an open `NSMenu` keeps the label, sublabel and tick it was
+built with; checked in isolation on Electron 44.4.1 and macOS 27. The previous design opened at
+once and wrote the numbers in as they landed. They never showed, so every menu was one open out
+of date, with nothing to suggest it.
 
-That is the only reason `menuModel.ts` rows carry an `id` and export `rowKey()`: the Electron
-item `id` is how a row is found again a moment later. **Identity is a name, not a position** —
-a refresh that comes back 401 replaces three window rows with one `Signed out` prompt, so
-positions would address the wrong row. A row whose name is not in the open menu is skipped,
-and that open menu keeps the numbers it was built with; the next one is built correctly.
-Adding a row means giving it an `InfoRowId`, and the `row identity` tests in
-`menuModel.test.ts` will fail if two rows can ever share one.
+Clicks are resolved the other way round: rows carry an `id`, and `onClick(id)` looks the row up
+in a model built *at the time of the click* (`namedRows`), because the other siesta app can sign
+out or remove an account while this menu is open. So a row needs an `id` that names what
+it is about (`account:<slug>`), not where it sits, and it has to be unique (there is a test for
+that).
 
 ## The single most important architectural fact
 
@@ -54,7 +55,7 @@ If you find yourself creating a `BrowserWindow`, you have taken a wrong turn.
 | File | What it is | Coverage |
 |---|---|---|
 | `src/menuModel.ts` | Every decision about which rows exist, what they say, whether they are clickable. Pure function over plain data. | 100%, in the gate |
-| `src/format.ts` | Percentages and friendly durations. Pure. | 100%, in the gate |
+| `src/format.ts` | Percentages, quota windows and friendly durations. Pure. | 100%, in the gate |
 | `src/main.ts` | Electron glue: Tray, Menu, powerMonitor, service wiring. | **excluded** in `vitest.config.ts` |
 
 `menuModel.ts` is to `main.ts` what `../streamdeck/src/actions/draw/*.ts` is to the action
@@ -78,9 +79,9 @@ Nothing outside `main.ts` may import `electron`.
    its own `"changed"` listener there to re-sync per-account state and re-point the poll
    timer, and `EventEmitter` runs listeners in registration order — going first repaints the
    title from a registry that has not yet heard about the new account.
-5. **`"snapshot"` fires twice for the active account** (`quota.ts:623-631`) — once tagged with
-   its slug, once aliased to `null`. Keep the alias, drop the rest, or every refresh repaints
-   twice.
+5. **`"snapshot"` fires twice for the active account** (`publish` in `quota.ts`) — once
+   tagged with its slug, once aliased to `null`. Keep the tagged ones: this app shows every
+   account, and only the tag says whose numbers they are.
 6. **Do not start `activeSessionService`.** It tails JSONL files and this app shows no active
    model.
 7. **Do not import from `apps/streamdeck`** — that app is not a library. `formatResetTime()`
@@ -109,10 +110,9 @@ and the Anthropic rate limit. Read the "Sharing a machine with a second app" sec
   under 5. Two apps polling independently means roughly twice the request rate against one
   shared limit; the menu refreshing on open is what keeps the numbers you read current, and
   the timer is what keeps the *title* honest between opens.
-- **One `requestAutoRefresh("menubar", …)` at startup, and that is the whole wiring.** The
-  registry re-points it at whichever account is active, so nothing here re-arms on a swap.
-  The `armAutoRefresh()` this app used to carry existed only because the old API bound to a
-  slug; it is gone, and re-introducing per-host slug tracking would be a step backwards.
+- **One `requestAutoRefresh("menubar", …, "all")` at startup, and that is the whole wiring.**
+  The registry works out which accounts that means every time they change, so nothing here
+  re-arms on a swap or a new login.
 - **Wake is handled in core.** `markAwake()` clears the coalesce window *and* schedules one
   catch-up when the snapshot has outlived the poll interval — timers do not run while the
   machine sleeps, so an overnight sleep would otherwise leave last night's number in the menu
