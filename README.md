@@ -100,7 +100,7 @@ The quota endpoint is the only piece of siestadeck that talks to Anthropic's ser
 
 - **Default: every 15 minutes, for the account you're actually on.** A key that shows quota keeps itself current while it's on screen and stops asking the moment it isn't. Switch accounts and the poll follows you.
 - **One request when a key first appears**, so a reloaded plugin shows a real number straight away instead of `--%` until the first tick.
-- **Nothing at all while you're not using Claude Code.** If Claude Code itself hasn't touched a project in 20 minutes, the background tick is skipped — a machine left running overnight makes no requests.
+- **Nothing at all while you're not using Claude Code.** If no Claude Code session has written anything in 20 minutes, the background tick is skipped — a machine left running overnight makes no requests.
 - **5-minute hard floor.** You can set a longer interval per key in the Property Inspector, or untick auto-refresh and press for it instead. You cannot set it below 5 minutes.
 - **A press is throttled to one request every 5 seconds**, per account, however fast you press. The menu bar app's refresh-on-open lands on the same throttle.
 - **One catch-up after sleep, or when the deck comes back.** Waking the machine, or plugging the Stream Deck back in, schedules a single refresh a few seconds later, and only if what's on screen is older than your interval — timers don't run while a laptop is asleep, and nothing polls while the deck is away, so otherwise the number would sit there stale. A wake and a reconnect arriving together still cost one request.
@@ -132,8 +132,9 @@ There's no limit on how many accounts you can keep. Cycle mode is a round-robin 
 siestadeck is a local utility. It does not phone home, does not collect analytics, and does not contact any third party other than Anthropic's official API. Specifically:
 
 - **Reads** your Claude Code OAuth token from the OS credential store — macOS Keychain entry `Claude Code-credentials`, or on Windows the `claude` CLI's `~/.claude/.credentials.json`. Written by Anthropic's `claude` CLI, not by this plugin.
-- **Reads** `~/.claude/projects/*/*.jsonl` transcripts from your local disk to surface the active model.
-- **Sends** authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage` with that token in the `Authorization` header. The response carries your 5h/7d quota, per-model weekly limits (Fable), and your pay-as-you-go extra-usage spend. No other data is sent; no other endpoint is contacted.
+- **Reads** `~/.claude/projects/*/*.jsonl` transcripts from your local disk to surface the active model and to tell whether Claude Code is in use.
+- **Sends** authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage` with that token in the `Authorization` header. The response carries your 5h/7d quota, per-model weekly limits (Fable), and your pay-as-you-go extra-usage spend.
+- **Sends** the same token to `https://api.anthropic.com/api/oauth/profile` to find out which account a login belongs to, and an account's refresh token to `https://console.anthropic.com/v1/oauth/token` to renew a login that has expired. Both are Anthropic's; no other endpoint is contacted.
 - **Writes** per-account credentials so you can switch without re-logging in. macOS: Keychain entries named `siestadeck-token-<slug>`. Windows: DPAPI-encrypted files under `%APPDATA%\siestadeck\creds\` (each blob is encrypted with the Windows user's DPAPI key — only that account can decrypt).
 - **Writes** an account registry containing only display name, email, slug, color, and tier — no tokens. Path: `~/.config/siestadeck/accounts.json` (macOS) or `%APPDATA%\siestadeck\accounts.json` (Windows).
 - **Opens** Terminal.app via `osascript` (macOS) or `cmd /k` (Windows) for OAuth login/logout flows so you can complete the browser auth round-trip yourself.

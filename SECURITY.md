@@ -32,7 +32,7 @@ Please include:
 siestadeck handles sensitive material — Anthropic OAuth tokens, account metadata, and shells out to OS-level tooling. Security-relevant areas of the codebase include:
 
 - **Credential storage** — `packages/core/src/keychain.ts`, `packages/core/src/accounts.ts`. Reads/writes macOS Keychain entries; never logs token contents.
-- **OAuth requests** — `packages/core/src/quota.ts`. Sends bearer-authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage`; no other endpoints are contacted.
+- **OAuth requests** — `packages/core/src/quota.ts`. Sends bearer-authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage`. Two more Anthropic endpoints are used: `https://api.anthropic.com/api/oauth/profile` to confirm whose login a token is (`packages/core/src/accounts.ts`), and `https://console.anthropic.com/v1/oauth/token` to renew an expired one (`packages/core/src/oauthRefresh.ts`). No others are contacted.
 - **Shell-out** — `packages/core/src/terminal.ts`. Uses `osascript` to launch Terminal.app for OAuth login/logout. No untrusted input is interpolated into the script.
 - **Local file reads** — `packages/core/src/activeSession.ts`. Read-only access to `~/.claude/` JSONL session transcripts.
 
