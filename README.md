@@ -62,6 +62,14 @@ Opening the menu *is* the refresh: the click fires one, and the numbers fill in 
 
 **Switch to …** names the login you'll land on and cycles through every saved account, exactly like the Switch Account key. Both apps read the same account registry and the same quota, so you can run them together and either one can drive a switch the other picks up — the menu re-reads the registry every time it opens.
 
+**To open it without a terminal**, put a launcher on your Desktop:
+
+```sh
+npm run desktop:launcher
+```
+
+Double-click the `Siesta.app` it leaves there and the menu opens by itself; if Siesta was already running, you get the menu of the one that is. It's a shortcut to this checkout rather than a packaged app, so run the command again if you move the folder. When something goes wrong, the log is in `~/Library/Logs/siesta.log`.
+
 macOS only, and not packaged as a signed `.app` yet: it runs from source. Everything else about it — the credentials, the polling limits, the privacy story below — is identical to the plugin, because it is the same core.
 
 ## Build from source
@@ -198,6 +206,7 @@ apps/desktop/        @siesta/desktop — the macOS menu bar app (macOS only)
                      a native NSMenu, no renderer, no BrowserWindow, no IPC
   src/menuModel.ts   pure, tested: snapshot + accounts → menu rows
   src/format.ts      pure, tested: percentages and reset countdowns
+  scripts/           tray icon rasterizer, and the Desktop launcher (launch.sh)
   assets/tray.svg    menu bar glyph (source of truth for the template icon)
   imgs/              rasterized tray PNGs (gitignored)
   dist/              rollup output (gitignored)

@@ -12,6 +12,7 @@
     "build": "rollup -c",
     "watch": "rollup -c -w",
     "start": "npm run build && electron .",
+    "launcher": "npm run build && node scripts/install-launcher.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
