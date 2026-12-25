@@ -208,7 +208,11 @@ export function colorForIndex(idx: number): string {
 export type Orderable = { slug: string; addedAt: string };
 
 /** The shape `registryFingerprint` reads. `Registry` in accounts.ts satisfies it. */
-export type Fingerprintable = { accounts: unknown; activeSlug: string | null };
+export type Fingerprintable = {
+  accounts: unknown;
+  activeSlug: string | null;
+  groups?: unknown;
+};
 
 /**
  * A value-equality stamp for the account registry: two documents with the same
@@ -236,6 +240,7 @@ export type Fingerprintable = { accounts: unknown; activeSlug: string | null };
  */
 export function registryFingerprint(reg: Fingerprintable): string {
   const rows = Array.isArray(reg.accounts) ? reg.accounts : [];
+  const groups = Array.isArray(reg.groups) ? reg.groups : [];
   return JSON.stringify([
     reg.activeSlug ?? null,
     rows.map((a: Partial<Record<string, unknown>>) => [
@@ -247,6 +252,13 @@ export function registryFingerprint(reg: Fingerprintable): string {
       a?.color ?? null,
       a?.addedAt ?? null,
       a?.lastUsedAt ?? null,
+      a?.group ?? null,
+    ]),
+    groups.map((g: Partial<Record<string, unknown>>) => [
+      g?.id ?? null,
+      g?.name ?? null,
+      g?.configDir ?? null,
+      g?.activeSlug ?? null,
     ]),
   ]);
 }
@@ -286,4 +298,102 @@ export function pickNextSlug(
   const idx = ordered.findIndex((a) => a.slug === activeSlug);
   const next = idx === -1 ? ordered[0]! : ordered[(idx + 1) % ordered.length]!;
   return next.slug === activeSlug ? null : next.slug;
+}
+
+// ── account groups ──────────────────────────────────────────────────────────
+//
+// A group is a set of accounts sharing one Claude Code config directory, and so
+// one signed-in account at a time. Sessions in different groups run side by side
+// on different accounts and know nothing of each other's history.
+//
+// The default directory, `~/.claude`, is the "main" group. It is implicit: the
+// registry records it as the top-level `activeSlug` and as accounts with no
+// `group`, which is exactly the document that existed before groups did, so
+// there is nothing to migrate and an older siesta still reads it correctly.
+
+export const MAIN_GROUP = "main";
+
+/** A group as the registry stores it. The main group is never stored. */
+export type GroupRow = {
+  id: string;
+  name: string;
+  /** Exactly what its sessions get as CLAUDE_CONFIG_DIR — see claudeKeychainService. */
+  configDir: string;
+  activeSlug: string | null;
+};
+
+type GroupedAccount = Orderable & { group?: string };
+
+/** The parts of the registry the group rules read. */
+export type GroupedRegistry<A extends GroupedAccount = GroupedAccount> = {
+  accounts: A[];
+  activeSlug: string | null;
+  groups?: GroupRow[];
+};
+
+/** The group an account is in. A group that no longer exists counts as main. */
+export function groupOf(reg: GroupedRegistry, account: { group?: string }): string {
+  const id = account.group;
+  return id != null && reg.groups?.some((g) => g.id === id) ? id : MAIN_GROUP;
+}
+
+export function accountsIn<A extends GroupedAccount>(reg: GroupedRegistry<A>, groupId: string): A[] {
+  return reg.accounts.filter((a) => groupOf(reg, a) === groupId);
+}
+
+export function activeIn(reg: GroupedRegistry, groupId: string): string | null {
+  if (groupId === MAIN_GROUP) return reg.activeSlug;
+  return reg.groups?.find((g) => g.id === groupId)?.activeSlug ?? null;
+}
+
+export function setActiveIn(reg: GroupedRegistry, groupId: string, slug: string | null): void {
+  if (groupId === MAIN_GROUP) {
+    reg.activeSlug = slug;
+    return;
+  }
+  const group = reg.groups?.find((g) => g.id === groupId);
+  if (group) group.activeSlug = slug;
+}
+
+/** The account a "next" press lands on within one group. See `pickNextSlug`. */
+export function pickNextIn(reg: GroupedRegistry, groupId: string): string | null {
+  return pickNextSlug(accountsIn(reg, groupId), activeIn(reg, groupId));
+}
+
+export type MovePlan =
+  | { ok: false; reason: string }
+  /** `remaining` is who the group being left is signed in to afterwards; null when nobody is left. */
+  | { ok: true; remaining: string | null };
+
+/**
+ * Whether `slug` may leave its group, and who that group is left with.
+ *
+ * An account lives in exactly one group because its refresh token is single-use:
+ * two directories holding the same login would each invalidate the other's the
+ * first time either renewed it. So a move takes the login away from the group
+ * being left, and the only question is what that group signs in as instead.
+ *
+ * Main is never left empty. That is the directory plain `claude` uses, and every
+ * terminal that is not in a group would find itself signed out.
+ */
+export function planMove(reg: GroupedRegistry, slug: string, to: string): MovePlan {
+  const account = reg.accounts.find((a) => a.slug === slug);
+  if (!account) return { ok: false, reason: `Unknown account: ${slug}` };
+  if (to !== MAIN_GROUP && !reg.groups?.some((g) => g.id === to)) {
+    return { ok: false, reason: `Unknown group: ${to}` };
+  }
+  const from = groupOf(reg, account);
+  if (from === to) return { ok: false, reason: "The account is already in that group." };
+  const others = accountsIn(reg, from).filter((a) => a.slug !== slug);
+  if (from === MAIN_GROUP && others.length === 0) {
+    return {
+      ok: false,
+      reason:
+        "It is the only account in the main group, and moving it would sign plain `claude` out. Log in to another account first.",
+    };
+  }
+  const active = activeIn(reg, from);
+  if (active === slug) return { ok: true, remaining: pickNextIn(reg, from) };
+  const kept = others.some((a) => a.slug === active) ? active : pickNextSlug(others, null);
+  return { ok: true, remaining: kept };
 }

@@ -6,6 +6,7 @@ import {
   buildMenuModel,
   namedRows,
   supportsSubtitles,
+  type GroupInput,
   type MenuInput,
   type MenuRow,
 } from "./menuModel.js";
@@ -39,13 +40,22 @@ function snapshot(overrides: Partial<QuotaSnapshot> = {}): QuotaSnapshot {
   };
 }
 
+function group(id: string, slugs: string[], activeSlug: string | null = slugs[0] ?? null): GroupInput {
+  return {
+    id,
+    name: id === "main" ? "Main" : id.toUpperCase(),
+    isMain: id === "main",
+    activeSlug,
+    accounts: slugs.map((s) => account(s)),
+  };
+}
+
 const signedOut = snapshot({ cooldownUntil: inSeconds(1800), cooldownReason: "auth" });
 const rateLimited = snapshot({ cooldownUntil: inSeconds(47), cooldownReason: "rate" });
 
 function build(overrides: Partial<MenuInput> = {}, snaps: Record<string, QuotaSnapshot> = {}) {
   return buildMenuModel({
-    accounts: [account("ada"), account("bob")],
-    activeSlug: "ada",
+    groups: [group("main", ["ada", "bob"])],
     snapshotFor: (slug) => snaps[slug],
     now: NOW,
     subtitles: true,
@@ -68,12 +78,13 @@ const accountRow = (rows: readonly MenuRow[], slug: string) => {
 const ONE_LINE = "5h 18% (1h 15m) · 7d 76% (2d 3h) · Fable 85%";
 
 describe("buildMenuModel", () => {
-  it("lists every account, then login and quit", () => {
+  it("lists every account, then login, groups and quit", () => {
     expect(labels(build().rows)).toEqual([
       "ada",
       "bob",
       "---",
       "Log in to Claude…",
+      "Account groups",
       "---",
       "Quit Siesta",
     ]);
@@ -106,7 +117,7 @@ describe("buildMenuModel", () => {
       const { rows } = build({}, { ada: signedOut, bob: signedOut });
       for (const slug of ["ada", "bob"]) {
         expect(accountRow(rows, slug).detail).toBe("Signed out — click to sign in again");
-        expect(accountRow(rows, slug).action).toEqual({ type: "login", slug });
+        expect(accountRow(rows, slug).action).toEqual({ type: "login", groupId: "main", slug });
       }
     });
 
@@ -129,15 +140,67 @@ describe("buildMenuModel", () => {
   });
 
   it("says so when there are no accounts, and still offers a way in and out", () => {
-    const { rows, trayTitle } = build({ accounts: [], activeSlug: null });
-    expect(labels(rows)).toEqual(["No accounts yet", "---", "Log in to Claude…", "---", "Quit Siesta"]);
+    const { rows, trayTitle } = build({ groups: [group("main", [])] });
+    expect(labels(rows)).toEqual(["No accounts yet", "---", "Log in to Claude…", "Account groups", "---", "Quit Siesta"]);
     expect(trayTitle).toBe(UNKNOWN);
   });
 
+  describe("with several groups", () => {
+    const groups = [group("main", ["ada", "bob"]), group("work", ["cleo"]), group("empty", [])];
+
+    it("puts each account under its group, and lets every group have one in use", () => {
+      const { rows } = build({ groups });
+      expect(labels(rows)).toEqual([
+        "Main", "ada", "bob", "---",
+        "WORK", "cleo", "---",
+        "EMPTY", "No accounts yet", "---",
+        "Open session in", "Log in to", "Account groups", "---",
+        "Quit Siesta",
+      ]);
+      expect(row(rows, "group:work").kind).toBe("header");
+      expect(accountRow(rows, "ada").checked && accountRow(rows, "cleo").checked).toBe(true);
+    });
+
+    it("falls back to plain lines for the headings on an older macOS", () => {
+      expect(row(build({ groups, subtitles: false }).rows, "group:work").kind).toBe("info");
+    });
+
+    it("opens sessions and logs in per group", () => {
+      const { rows } = build({ groups });
+      expect(row(rows, "openSession:work")).toMatchObject({ action: { type: "openSession", groupId: "work" } });
+      expect(row(rows, "login:work")).toMatchObject({ action: { type: "login", groupId: "work" } });
+    });
+
+    it("signs a lapsed account back in where it lives", () => {
+      const { rows } = build({ groups }, { cleo: signedOut });
+      expect(accountRow(rows, "cleo").action).toEqual({ type: "login", groupId: "work", slug: "cleo" });
+    });
+
+    it("moves any account to any group, ticking the one it is in", () => {
+      const { rows } = build({ groups });
+      expect(row(rows, "move:ada:main")).toMatchObject({ checked: true });
+      expect(row(rows, "move:ada:work")).toMatchObject({
+        checked: false,
+        action: { type: "moveAccount", slug: "ada", groupId: "work" },
+      });
+    });
+
+    it("can remove any group but main", () => {
+      const removable = namedRows(build({ groups }).rows).filter((r) => r.id.startsWith("removeGroup:"));
+      expect(removable.map((r) => r.id)).toEqual(["removeGroup:work", "removeGroup:empty"]);
+    });
+  });
+
+  it("offers only to create a group while there is just main", () => {
+    const menu = row(build().rows, "groups");
+    expect(menu.kind === "submenu" && labels(menu.rows)).toEqual(["New group…"]);
+  });
+
   describe("tray title", () => {
-    it("is the 5h percentage of the account in use", () => {
-      const snaps = { ada: snapshot(), bob: snapshot({ fiveHour: { utilization: 0.42, resetsAt: null } }) };
-      expect(build({ activeSlug: "bob" }, snaps).trayTitle).toBe("42%");
+    it("is the 5h percentage of the account plain claude is using", () => {
+      const groups = [group("main", ["ada", "bob"], "bob"), group("work", ["cleo"])];
+      const snaps = { ada: snapshot(), bob: snapshot({ fiveHour: { utilization: 0.42, resetsAt: null } }), cleo: snapshot() };
+      expect(build({ groups }, snaps).trayTitle).toBe("42%");
     });
 
     it("falls back to the weekly window, labelled, for an account with no 5h one", () => {
@@ -156,7 +219,11 @@ describe("buildMenuModel", () => {
   });
 
   it("keeps ids unique across every layout, or Electron would address the wrong item", () => {
-    for (const { rows } of [build(), build({ accounts: [], activeSlug: null })]) {
+    for (const { rows } of [
+      build(),
+      build({ groups: [group("main", ["ada"]), group("work", ["bob"]), group("other", [])] }),
+      build({ groups: [group("main", [])] }),
+    ]) {
       const ids = namedRows(rows).map((r) => r.id);
       expect(new Set(ids).size).toBe(ids.length);
     }

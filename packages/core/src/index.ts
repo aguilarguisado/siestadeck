@@ -13,7 +13,8 @@
  * Deliberately internal — listed so the omissions read as decisions rather than
  * oversights: `keychain.ts`, `credentialStore.ts`, `oauthRefresh.ts` (credential
  * handling is `accountsService`'s job and nothing outside should reach past it),
- * `idle.ts`, `log()` itself, and every policy helper except `pickNextSlug`.
+ * `groups.ts` and `claudeDirs.ts` (the files behind an account group),
+ * `idle.ts`, `log()` itself, and every policy helper except `MAIN_GROUP`.
  * Also internal: `claudeSettingsJson` and `readClaudeSettings`, because
  * `updateClaudeSettings(fn)` is the only safe way to touch a file Claude Code
  * owns; `MIN_AUTO_POLL_MS`, because the clamp is enforced in the service and a
@@ -33,7 +34,7 @@
 export { setLogger, type Logger } from "./log.js";
 
 // ── services ────────────────────────────────────────────────────────────────
-export { accountsService, AccountsService, type Account } from "./accounts.js";
+export { accountsService, AccountsService, type Account, type AccountGroup } from "./accounts.js";
 export { quotaRegistry, QuotaRegistry, type AutoTarget } from "./quota.js";
 export {
   activeSessionService,
@@ -50,10 +51,9 @@ export type {
   BackoffReason,
 } from "./quotaPolicy.js";
 
-// ── account cycle order ─────────────────────────────────────────────────────
-// Callers pass `Account[]`, which structurally satisfies the `Orderable[]`
-// parameter, so the ordering contract itself stays private.
-export { pickNextSlug } from "./accountsPolicy.js";
+// ── account groups ──────────────────────────────────────────────────────────
+// The id of the group plain `claude` belongs to, for hosts that name one.
+export { MAIN_GROUP } from "./accountsPolicy.js";
 
 // ── platform + owned files ──────────────────────────────────────────────────
 export { isMac, isWindows } from "./platform.js";

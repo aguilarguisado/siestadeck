@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**siesta** — a monorepo whose apps turn Claude Code's local telemetry into a live readout of quota (5h / 7d / per-model Fable weekly Max windows), spend, active model, for every saved account at once, plus a one-press multi-account switcher. Reads from local `~/.claude/` telemetry plus Anthropic's undocumented OAuth `/api/oauth/usage` endpoint, with intelligent rate-limiting. Targets macOS (validated) and Windows (CI builds; not yet validated end-to-end on a physical Windows + Stream Deck setup).
+**siesta** — a monorepo whose apps turn Claude Code's local telemetry into a live readout of quota (5h / 7d / per-model Fable weekly Max windows), spend, active model, for every saved account at once, plus a one-press multi-account switcher and account groups (different logins in different terminals at the same time). Reads from local `~/.claude/` telemetry plus Anthropic's undocumented OAuth `/api/oauth/usage` endpoint, with intelligent rate-limiting. Targets macOS (validated) and Windows (CI builds; not yet validated end-to-end on a physical Windows + Stream Deck setup).
 
 ```
 packages/core/       @siesta/core — everything that isn't UI
@@ -45,7 +45,7 @@ The coverage gate excludes Stream Deck SDK glue (action wrapper classes), the El
 ## Architecture (the big picture)
 
 ```
-~/.claude/projects/.../*.jsonl              ─┐
+<config dir of each group>/projects/*.jsonl ─┐
 Anthropic OAuth /api/oauth/usage             │
 Keychain (mac) / DPAPI (Windows) credentials ├─► @siesta/core services
 accountsRegistryJson (paths.ts)             ─┘   (EventEmitter snapshots)
@@ -82,7 +82,7 @@ accountsRegistryJson (paths.ts)             ─┘   (EventEmitter snapshots)
 
 ## Where to look when working in...
 
-- **[packages/core/](packages/core/CLAUDE.md)** — snapshot model, the three data sources, quota refresh policy (5s coalesce, 1→10min 429 backoff, idle gating, refcounted auto-refresh, wake catch-up), atomic account swap.
+- **[packages/core/](packages/core/CLAUDE.md)** — snapshot model, the three data sources, quota refresh policy (5s coalesce, 1→10min 429 backoff, idle gating, refcounted auto-refresh, wake catch-up), atomic account swap, account groups.
 - **[apps/streamdeck/src/actions/](apps/streamdeck/src/actions/CLAUDE.md)** — Stream Deck action classes, lifecycle events, settings, the lazy-service `acquire`/`release` reference-counting contract.
 - **[apps/streamdeck/src/render/](apps/streamdeck/src/render/CLAUDE.md)** — SVG generation, resvg-wasm pipeline, font handling, LRU cache, theme tokens.
 - **[apps/streamdeck/io.github.aguilarguisado.siestadeck.sdPlugin/](apps/streamdeck/io.github.aguilarguisado.siestadeck.sdPlugin/CLAUDE.md)** — Manifest, Property Inspector HTML, datasource event protocol.
@@ -90,7 +90,7 @@ accountsRegistryJson (paths.ts)             ─┘   (EventEmitter snapshots)
 
 ## Cross-cutting conventions
 
-- **Platform-aware, not OS-locked — except where an app says otherwise.** macOS and Windows are both targets for `packages/core` and `apps/streamdeck`. Platform branches live in `packages/core/src/platform.ts` (`isMac`/`isWindows`) and are funneled through `paths.ts` (filesystem locations), `credentialStore.ts` (Keychain on mac, DPAPI on Windows), and `terminal.ts` (osascript on mac, `cmd /k` on Windows). Never hardcode `os.homedir()/.claude/...` paths — use `paths.ts`. Linux has no Stream Deck app, so don't add a Linux branch. `apps/desktop` is **macOS-only by design** — don't add platform branches there; its CI build step is gated on `macos-latest`.
+- **Platform-aware, not OS-locked — except where an app says otherwise.** macOS and Windows are both targets for `packages/core` and `apps/streamdeck`. Platform branches live in `packages/core/src/platform.ts` (`isMac`/`isWindows`) and are funneled through `paths.ts` (filesystem locations), `credentialStore.ts` (Keychain on mac, DPAPI on Windows), and `terminal.ts` (osascript on mac, `cmd /k` on Windows). Never hardcode `os.homedir()/.claude/...` paths — use `paths.ts`, and `allProjectsDirs()` for session files, since each account group has its own. Linux has no Stream Deck app, so don't add a Linux branch. `apps/desktop` is **macOS-only by design** — don't add platform branches there; its CI build step is gated on `macos-latest`.
 - **`Bundler` module resolution + `.js` import suffixes.** All intra-package imports use `.js` extensions even though sources are `.ts`. Don't strip them — the suffixes keep the source portable. Cross-package imports use the bare specifier `@siesta/core`.
 - **Both apps' `tsconfig.json` set `rootDir: "../.."` on purpose.** It is what widens `@rollup/plugin-typescript`'s file filter to cover `packages/core/src/**`. Narrow it and Rollup reads raw `.ts` and dies with a parse error that names a core file and explains nothing; delete it and TS 6 errors with TS5011.
 - **EventEmitter singletons.** Services export a default singleton (`accountsService`, `quotaRegistry`, `activeSessionService`). Never `new` them in actions.

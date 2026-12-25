@@ -58,7 +58,10 @@ quotaRegistry.on("snapshot", (snap) => {
 // banners — keeping this host-side is what makes that the host's call.
 accountsService.on("swapped", (slug: string) => {
   const acct = accountsService.get(slug);
-  if (acct) notify("siestadeck", `Switched to ${acct.displayName} — restart Claude Code to apply`);
+  if (!acct) return;
+  const group = accountsService.groups().find((g) => g.id === accountsService.groupIdOf(slug));
+  const where = group && !group.isMain ? ` in ${group.name}` : "";
+  notify("siestadeck", `Switched to ${acct.displayName}${where} — restart Claude Code to apply`);
 });
 
 void initRasterizer().catch((err) => streamDeck.logger.error(`rasterizer init: ${err}`));

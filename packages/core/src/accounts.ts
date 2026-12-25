@@ -1,7 +1,16 @@
 import { EventEmitter } from "node:events";
 import os from "node:os";
 
+import { setGroupConfigDirs } from "./claudeDirs.js";
 import {
+  claudeSeesLogin,
+  prepareGroupDir,
+  removeGroupCommand,
+  shellQuote,
+  writeGroupCommand,
+} from "./groups.js";
+import {
+  clearClaudeCredentials,
   readClaudeCredentials,
   readGenericPassword,
   snapshotClaudeCredentials,
@@ -10,22 +19,31 @@ import {
   type ClaudeCredentials,
 } from "./keychain.js";
 import {
+  accountsIn,
+  activeIn,
   colorForIndex,
   decideCredsSource,
   detectCorruptedStashes,
+  groupOf,
   liveOutranksStash,
+  MAIN_GROUP,
+  pickNextIn,
+  planMove,
   preferLiveOverStash,
   registryFingerprint,
   sameEmail,
+  setActiveIn,
   SOFT_ACCOUNT_LIMIT,
   stableOrder,
   type CredsSource,
+  type GroupRow,
   type StashEntry,
 } from "./accountsPolicy.js";
 import { readJsonOr, writeJsonAtomic } from "./atomicJson.js";
 import { log } from "./log.js";
 import { OAuthRefreshRejected, refreshOAuthToken } from "./oauthRefresh.js";
-import { accountsRegistryJson as REGISTRY_PATH } from "./paths.js";
+import { accountsRegistryJson as REGISTRY_PATH, groupConfigDir } from "./paths.js";
+import { isMac } from "./platform.js";
 
 export const PLUGIN_KEYCHAIN_PREFIX = "siestadeck-token";
 
@@ -38,9 +56,19 @@ export type Account = {
   color: string;
   addedAt: string;
   lastUsedAt: string;
+  /** The account group it belongs to; absent means the main one. */
+  group?: string;
 };
 
-type Registry = { accounts: Account[]; activeSlug: string | null };
+/** An account group as a host sees it, the main one included. */
+export type AccountGroup = {
+  id: string;
+  name: string;
+  isMain: boolean;
+  activeSlug: string | null;
+};
+
+type Registry = { accounts: Account[]; activeSlug: string | null; groups?: GroupRow[] };
 
 /**
  * How long to wait, in steps, for another process to write down the token it
@@ -97,7 +125,7 @@ function describeError(err: unknown): string {
 }
 
 export class AccountsService extends EventEmitter {
-  private registry: Registry = { accounts: [], activeSlug: null };
+  private current: Registry = { accounts: [], activeSlug: null };
   private pollTimer?: NodeJS.Timeout;
   /** Serialises `mutateRegistry` / `reload` within this process. See `mutateRegistry`. */
   private chain: Promise<void> = Promise.resolve();
@@ -112,6 +140,19 @@ export class AccountsService extends EventEmitter {
    */
   private emailMemo = new Map<string, string | null>();
   private static readonly EMAIL_MEMO_CAP = 16;
+
+  /**
+   * The document this process is serving. Assigning it also tells the modules
+   * that read session files where the groups keep theirs, so the two can't drift.
+   */
+  private get registry(): Registry {
+    return this.current;
+  }
+
+  private set registry(reg: Registry) {
+    this.current = reg;
+    setGroupConfigDirs(() => (reg.groups ?? []).map((g) => g.configDir));
+  }
 
   async start(): Promise<void> {
     // Each helper below re-reads the registry itself, so this read is not what
@@ -128,7 +169,9 @@ export class AccountsService extends EventEmitter {
     });
     await this.reconcilePaletteColors();
     await this.removeCrossWiredStashes();
-    await this.adoptCurrentLogin({ intent: "passive" });
+    for (const { id } of this.groups()) {
+      await this.adoptCurrentLogin({ intent: "passive", groupId: id });
+    }
     this.emit("changed");
   }
 
@@ -252,17 +295,56 @@ export class AccountsService extends EventEmitter {
    * so a live reference handed to a caller would silently detach from the
    * registry it came from at the next await.
    */
-  list(): Account[] {
-    return stableOrder(this.registry.accounts).map((a) => ({ ...a }));
+  list(groupId?: string): Account[] {
+    const rows = groupId == null ? this.registry.accounts : accountsIn(this.registry, groupId);
+    return stableOrder(rows).map((a) => ({ ...a }));
   }
 
+  /** The account plain `claude` is signed in to: the main group's. */
   get activeSlug(): string | null {
     return this.registry.activeSlug;
   }
 
-  /** Whether `slug` is the account Claude Code is signed in to. */
+  /** Every group, main first, then in the order they were created. */
+  groups(): AccountGroup[] {
+    return [
+      { id: MAIN_GROUP, name: "Main", isMain: true, activeSlug: this.registry.activeSlug },
+      ...(this.registry.groups ?? []).map(({ id, name, activeSlug }) => ({
+        id,
+        name,
+        isMain: false,
+        activeSlug,
+      })),
+    ];
+  }
+
+  /** The account signed in to `groupId`, or null. */
+  activeSlugIn(groupId: string): string | null {
+    return activeIn(this.registry, groupId);
+  }
+
+  /** The group `slug` belongs to. An unknown slug counts as main. */
+  groupIdOf(slug: string): string {
+    return groupOf(this.registry, this.get(slug) ?? {});
+  }
+
+  /** Whether `slug` is the account its own group is signed in to. */
   isActive(slug: string): boolean {
-    return this.registry.activeSlug === slug;
+    return this.activeSlugIn(this.groupIdOf(slug)) === slug;
+  }
+
+  /**
+   * The account a "next" press should swap to within `groupId`, or null when
+   * there is nowhere to go. Rotation never leaves a group: the others belong to
+   * sessions this press is not about.
+   */
+  nextSlug(groupId: string = MAIN_GROUP): string | null {
+    return pickNextIn(this.registry, groupId);
+  }
+
+  /** The CLAUDE_CONFIG_DIR of `groupId`; null for the default directory. */
+  private configDirOf(groupId: string): string | null {
+    return this.registry.groups?.find((g) => g.id === groupId)?.configDir ?? null;
   }
 
   /** A copy of the account, or undefined. See `list()` for why it is a copy. */
@@ -334,12 +416,14 @@ export class AccountsService extends EventEmitter {
     // Sample the selection once, alongside the account: `this.registry` is
     // replaced wholesale by any queued mutation, so re-reading the field after
     // the awaits below could mix two different documents into one decision.
-    const isActive = this.registry.activeSlug === slug;
+    const groupId = this.groupIdOf(slug);
+    const isActive = this.activeSlugIn(groupId) === slug;
+    const configDir = this.configDirOf(groupId);
     const stash = await this.readStash(slug);
     const stashToken = tokenOf(stash);
 
     if (isActive || opts.checkLive) {
-      const live = await this.readLive();
+      const live = await this.readLive(configDir);
       const liveToken = tokenOf(live);
       // Not selected here, yet possibly the login on file all the same: someone
       // ran `claude auth login` by hand, and Claude Code has been renewing it
@@ -367,26 +451,29 @@ export class AccountsService extends EventEmitter {
     return { creds: stash, source: stash ? "stash" : "none", adopted: false };
   }
 
-  /** The login Claude Code is using, or null when it can't be read. */
-  private async readLive(): Promise<ClaudeCredentials | null> {
+  /** The login a group's sessions are using, or null when it can't be read. */
+  private async readLive(configDir: string | null): Promise<ClaudeCredentials | null> {
     try {
-      return await readClaudeCredentials();
+      return await readClaudeCredentials(configDir);
     } catch {
       return null;
     }
   }
 
   /**
-   * Sign Claude Code in with `creds`, leaving everything in that entry which is
-   * not the account's login where it was — see `ClaudeCredentials`.
+   * Sign a group's config directory in with `creds`, leaving everything in that
+   * entry which is not the account's login where it was — see `ClaudeCredentials`.
    */
-  private async writeLive(creds: ClaudeCredentials): Promise<void> {
-    const live = await this.readLive();
+  private async writeLive(configDir: string | null, creds: ClaudeCredentials): Promise<void> {
+    const live = await this.readLive(configDir);
     // Swaps used to carry the whole entry along, so a stash can still be holding
-    // MCP sign-ins. Hand them back, unless the entry has newer ones.
+    // MCP sign-ins that belong to the default directory. Hand them back there,
+    // unless it has newer ones; a group's directory never sees them.
+    const strays = configDir == null ? creds : {};
     await writeClaudeCredentials(
       os.userInfo().username,
-      JSON.stringify({ ...creds, ...live, claudeAiOauth: creds.claudeAiOauth }),
+      JSON.stringify({ ...strays, ...live, claudeAiOauth: creds.claudeAiOauth }),
+      configDir,
     );
   }
 
@@ -459,7 +546,7 @@ export class AccountsService extends EventEmitter {
       // account's live credentials that Claude Code is actively using.
       if (source === "live") {
         this.emailMemo.delete(oauth.accessToken);
-        await this.writeLive(next);
+        await this.writeLive(this.configDirOf(this.groupIdOf(slug)), next);
       }
     } catch (err) {
       log().warn(`accounts[${slug}]: refresh write-back failed: ${describeError(err)}`);
@@ -489,15 +576,17 @@ export class AccountsService extends EventEmitter {
   }
 
   /**
-   * True when `reg`'s `activeSlug` points at an account that still exists.
+   * True when `groupId` is signed in to an account that still exists and is
+   * still in it.
    *
    * Takes the document explicitly rather than reading `this.registry`: this is
    * called from inside a mutation closure, where the only correct subject is the
    * freshly-read document, and an implicit `this.registry` read would be correct
    * only by coincidence.
    */
-  private hasValidSelection(reg: Registry): boolean {
-    return reg.activeSlug != null && reg.accounts.some((a) => a.slug === reg.activeSlug);
+  private hasValidSelection(reg: Registry, groupId: string): boolean {
+    const active = activeIn(reg, groupId);
+    return active != null && accountsIn(reg, groupId).some((a) => a.slug === active);
   }
 
   /**
@@ -513,13 +602,19 @@ export class AccountsService extends EventEmitter {
    *    sticky: Siesta keeps showing the account *you* picked even if Claude Code
    *    is currently logged in to a different one.
    *
+   * `groupId` says whose directory to read. An account that turns up signed in to
+   * a group other than its own is a case for the intent too: found in passing, it
+   * is left where it is; signed in on purpose, that is where the user wants it.
+   *
    * Returns the resulting active slug, or null if there were no live credentials.
    */
   private async adoptCurrentLogin(opts: {
     displayName?: string;
     intent: "passive" | "explicit";
+    groupId: string;
   }): Promise<string | null> {
-    const creds = await this.readLive();
+    const { groupId } = opts;
+    const creds = await this.readLive(this.configDirOf(groupId));
     if (!creds) return null;
     // Memoized: the Login poll retries a write it could not adopt on every tick,
     // and a dead token must cost one /profile call, not one every two seconds.
@@ -537,15 +632,24 @@ export class AccountsService extends EventEmitter {
     // the deliberate pick already recorded in the other process's document,
     // breaking the sticky-selection rule this method's contract promises.
     return await this.mutateRegistry<string | null>(async (reg) => {
-      const setActive = opts.intent === "explicit" || !this.hasValidSelection(reg);
+      const setActive = opts.intent === "explicit" || !this.hasValidSelection(reg, groupId);
       const existing = reg.accounts.find((a) => sameEmail(a.email, email));
       if (existing) {
+        const from = groupOf(reg, existing);
+        if (from !== groupId) {
+          if (opts.intent === "passive") return activeIn(reg, groupId);
+          // A login made here is a new one, not a copy of the one the account
+          // had in its old group, so the sessions there keep working. The group
+          // just has no account of siesta's to show until it switches to one.
+          if (activeIn(reg, from) === existing.slug) setActiveIn(reg, from, null);
+          this.assignGroup(existing, groupId);
+        }
         await this.stashCreds(existing.slug, creds);
         if (setActive) {
-          reg.activeSlug = existing.slug;
+          setActiveIn(reg, groupId, existing.slug);
           existing.lastUsedAt = new Date().toISOString();
         }
-        return reg.activeSlug;
+        return activeIn(reg, groupId);
       }
       const baseName = opts.displayName?.trim() || email.split("@")[0] || "account";
       const slug = this.uniqueSlug(reg, slugify(baseName));
@@ -559,16 +663,23 @@ export class AccountsService extends EventEmitter {
         addedAt: new Date().toISOString(),
         lastUsedAt: new Date().toISOString(),
       };
+      this.assignGroup(acct, groupId);
       reg.accounts.push(acct);
       this.warnIfCrowded(reg);
-      if (setActive) reg.activeSlug = slug;
+      if (setActive) setActiveIn(reg, groupId, slug);
       // Stash before the registry row that names it is written: an orphan
       // registry row renders as a broken account until the user re-logs in,
       // whereas an orphan stash is invisible. Costs a keychain spawn inside the
       // read-to-rename window, which the in-process chain makes free of races.
       await this.stashCreds(slug, creds);
-      return reg.activeSlug;
+      return activeIn(reg, groupId);
     });
+  }
+
+  /** Main is recorded as the absence of a group, so that is how it is assigned. */
+  private assignGroup(row: Account, groupId: string): void {
+    if (groupId === MAIN_GROUP) delete row.group;
+    else row.group = groupId;
   }
 
   /**
@@ -651,7 +762,7 @@ export class AccountsService extends EventEmitter {
         removed.push(a.slug);
         return false;
       });
-      if (reg.activeSlug && removed.includes(reg.activeSlug)) reg.activeSlug = null;
+      this.dropDanglingSelections(reg, removed);
       return removed;
     });
     if (dropped.length === 0) return;
@@ -679,11 +790,16 @@ export class AccountsService extends EventEmitter {
    * of its 30-minute auth backoff.
    *
    * Subsequent calls cancel any prior poll loop.
+   *
+   * `groupId` is the group being signed in to, whose directory is the one the
+   * login will land in. Pair it with `loginCommand(groupId)`.
    */
   pollForNewLogin(
     displayName?: string,
-    opts: { timeoutMs?: number; intervalMs?: number } = {},
+    opts: { timeoutMs?: number; intervalMs?: number; groupId?: string } = {},
   ): void {
+    const groupId = opts.groupId ?? MAIN_GROUP;
+    const configDir = this.configDirOf(groupId);
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const intervalMs = opts.intervalMs ?? 2_000;
     if (this.pollTimer) {
@@ -694,7 +810,7 @@ export class AccountsService extends EventEmitter {
     // `undefined` until the baseline read lands. Comparing against a baseline
     // not yet taken would offer the login already on file as the new one.
     let baseline: string | null | undefined;
-    void snapshotClaudeCredentials().then((v) => (baseline = v));
+    void snapshotClaudeCredentials(configDir).then((v) => (baseline = v));
     // An adoption spends a keychain read and a /profile call, which can outlast
     // the interval; a second tick must not start a second adoption meanwhile.
     let busy = false;
@@ -711,9 +827,9 @@ export class AccountsService extends EventEmitter {
       if (busy || baseline === undefined) return;
       busy = true;
       try {
-        const current = await snapshotClaudeCredentials();
+        const current = await snapshotClaudeCredentials(configDir);
         if (current != null && current !== baseline) {
-          const slug = await this.adoptCurrentLogin({ displayName, intent: "explicit" });
+          const slug = await this.adoptCurrentLogin({ displayName, intent: "explicit", groupId });
           if (slug) {
             stop();
             this.emit("changed");
@@ -775,14 +891,17 @@ export class AccountsService extends EventEmitter {
   }
 
   /**
-   * Swap the active account by writing its stashed credentials back into the
-   * keychain entry that Claude Code reads from. Atomic from Claude Code's
-   * perspective since `security add-generic-password -U` overwrites in place.
+   * Make `slug` the account its group is signed in to, by writing its stashed
+   * credentials into the entry that group's Claude Code sessions read. Atomic
+   * from Claude Code's perspective since `security add-generic-password -U`
+   * overwrites in place. Other groups are not touched.
    */
   async swap(slug: string): Promise<void> {
     const acct = this.get(slug);
     if (!acct) throw new Error(`Unknown account: ${slug}`);
-    const live = await this.readLive();
+    const groupId = this.groupIdOf(slug);
+    const configDir = this.configDirOf(groupId);
+    const live = await this.readLive(configDir);
     if (live && (await this.liveBeatsStash(live, acct))) {
       // The live entry already *is* this account, and newer — adopt it instead
       // of swapping a retired credential in over the top of it.
@@ -790,7 +909,7 @@ export class AccountsService extends EventEmitter {
     } else {
       const stash = JSON.parse(await readGenericPassword(keychainServiceFor(slug))) as ClaudeCredentials;
       if (live) await this.rescueLive(live, slug);
-      await this.writeLive(stash);
+      await this.writeLive(configDir, stash);
     }
     this.emailMemo.clear();
     const orphaned = await this.mutateRegistry((reg) => {
@@ -808,11 +927,11 @@ export class AccountsService extends EventEmitter {
       // the registry naming the account we just swapped away from, and leave the
       // stale selection on disk describing a session it no longer owns.
       if (!row) {
-        reg.activeSlug = null;
+        setActiveIn(reg, groupId, null);
         return true;
       }
       row.lastUsedAt = new Date().toISOString();
-      reg.activeSlug = slug;
+      setActiveIn(reg, groupId, slug);
       return false;
     });
     // Emitted on both paths: the selection moved either way, and consumers that
@@ -855,7 +974,7 @@ export class AccountsService extends EventEmitter {
     if (!token) return;
     // The usual case, settled without the network: it is the outgoing account's
     // login and its stash already has it.
-    const outgoing = this.registry.activeSlug;
+    const outgoing = this.activeSlugIn(this.groupIdOf(incoming));
     if (outgoing && tokenOf(await this.readStash(outgoing)) === token) return;
     const email = await this.resolveEmail(token);
     if (!email) {
@@ -868,13 +987,145 @@ export class AccountsService extends EventEmitter {
     await this.stashCreds(owner.slug, live);
   }
 
-  /** The shell command that signs Claude Code in, prefilling `slug`'s address if given. */
-  loginCommand(slug?: string): string {
+  /**
+   * Create an account group: a Claude Code config directory of its own and a
+   * `claude-<id>` command that opens a session in it. Empty until an account is
+   * moved or signed in to it.
+   *
+   * With `share` off the group has none of the user's settings, instructions,
+   * skills, plugins or MCP servers. `command` is null when the name was already
+   * taken by a file siesta did not write; the group works all the same, just not
+   * under that command.
+   */
+  async createGroup(
+    name: string,
+    { share = true }: { share?: boolean } = {},
+  ): Promise<{ group: AccountGroup; command: string | null }> {
+    if (!isMac) throw new Error("Account groups can only be created on macOS for now.");
+    const label = name.trim();
+    // Empty when nothing in the name survives as a letter or digit; slugify's own
+    // fallback would quietly turn that into a group called "account".
+    if (!/[a-z0-9]/i.test(label)) throw new Error("A group name needs at least one letter or digit.");
+    const id = slugify(label);
+    if (this.groups().some((g) => g.id === id)) throw new Error(`There is already a group called "${id}".`);
+    const configDir = groupConfigDir(id);
+    await prepareGroupDir(configDir, { share });
+    const command = await writeGroupCommand(id, configDir);
+    await this.mutateRegistry((reg) => {
+      reg.groups ??= [];
+      if (!reg.groups.some((g) => g.id === id)) {
+        reg.groups.push({ id, name: label, configDir, activeSlug: null });
+      }
+    });
+    this.emit("changed");
+    return { group: { id, name: label, isMain: false, activeSlug: null }, command };
+  }
+
+  /**
+   * Move an account to another group, login included. See `planMove` for the
+   * rules. The first account to arrive in a group is the one it signs in to.
+   *
+   * `visible` is Claude Code's own answer to whether it can see the login that
+   * was written for it: null when nothing was written or it couldn't be asked.
+   */
+  async moveAccount(slug: string, to: string): Promise<{ visible: boolean | null }> {
+    const plan = planMove(this.registry, slug, to);
+    if (!plan.ok) throw new Error(plan.reason);
+    const from = this.groupIdOf(slug);
+    const fromDir = this.configDirOf(from);
+
+    // Asked of the entry itself, not only of the registry. A session left open
+    // from before the last swap writes its own account back when it renews, so
+    // the group can be using this login without it being the one selected — and
+    // two directories sharing one login is what a move must never leave behind.
+    const signedIn = await this.secureLogin(fromDir);
+    if (this.activeSlugIn(from) === slug || signedIn === slug) {
+      if (plan.remaining) await this.swap(plan.remaining);
+      else if (fromDir != null) await clearClaudeCredentials(fromDir);
+    }
+
+    const activate = await this.mutateRegistry((reg) => {
+      const row = reg.accounts.find((a) => a.slug === slug);
+      if (!row) throw new Error(`Account removed while moving: ${slug}`);
+      if (activeIn(reg, from) === slug) setActiveIn(reg, from, null);
+      this.assignGroup(row, to);
+      return !this.hasValidSelection(reg, to);
+    });
+    if (!activate) {
+      this.emit("changed");
+      return { visible: null };
+    }
+    await this.swap(slug);
+    const toDir = this.configDirOf(to);
+    return { visible: toDir == null ? null : await claudeSeesLogin(toDir) };
+  }
+
+  /**
+   * Delete a group. Its accounts go back to main and its directory is signed out,
+   * but not deleted: that is where the history of its sessions is.
+   */
+  async removeGroup(groupId: string): Promise<void> {
+    const configDir = this.configDirOf(groupId);
+    if (configDir == null) throw new Error(`Unknown group: ${groupId}`);
+    await this.secureLogin(configDir);
+    await clearClaudeCredentials(configDir);
+    await removeGroupCommand(groupId);
+    await this.mutateRegistry((reg) => {
+      for (const row of accountsIn(reg, groupId)) this.assignGroup(row, MAIN_GROUP);
+      reg.groups = (reg.groups ?? []).filter((g) => g.id !== groupId);
+      if (reg.groups.length === 0) delete reg.groups;
+    });
+    this.emit("changed");
+  }
+
+  /**
+   * Make sure the login a config directory is using is also in its owner's
+   * stash, and say who that is — null when it is signed out, or signed in to an
+   * account siesta doesn't have.
+   *
+   * For callers about to destroy the live copy, so not knowing is an error: a
+   * stash that is merely behind is a dead login, and finding that out afterwards
+   * is too late.
+   */
+  private async secureLogin(configDir: string | null): Promise<string | null> {
+    const live = await this.readLive(configDir);
+    const token = tokenOf(live);
+    if (!live || !token) return null;
+    for (const { slug } of this.registry.accounts) {
+      if (tokenOf(await this.readStash(slug)) === token) return slug;
+    }
+    const email = await this.resolveEmail(token);
+    if (!email) {
+      throw new Error("Couldn't check whose login that group is using. Try again when you are online.");
+    }
+    const owner = this.registry.accounts.find((a) => sameEmail(a.email, email));
+    if (!owner) return null;
+    if (liveOutranksStash(freshnessOf(live, await this.readStash(owner.slug)))) {
+      await this.stashCreds(owner.slug, live);
+    }
+    return owner.slug;
+  }
+
+  /** The shell command that signs `groupId` in, prefilling `slug`'s address if given. */
+  loginCommand(groupId: string = MAIN_GROUP, slug?: string): string {
     const email = slug != null ? this.get(slug)?.email : undefined;
     // Goes into a terminal, and on Windows there is no quoting worth trusting, so
     // an address is only passed on when it could not mean anything to a shell.
     const safe = email != null && /^[\w.+-]+@[\w.-]+$/.test(email);
-    return safe ? `claude auth login --email ${email}` : "claude auth login";
+    return this.inGroup(groupId, safe ? `claude auth login --email ${email}` : "claude auth login");
+  }
+
+  /** The shell command that opens a Claude Code session in `groupId`. */
+  sessionCommand(groupId: string = MAIN_GROUP): string {
+    return this.inGroup(groupId, "claude");
+  }
+
+  private inGroup(groupId: string, command: string): string {
+    const configDir = this.configDirOf(groupId);
+    if (configDir == null) return command;
+    return isMac
+      ? `CLAUDE_CONFIG_DIR=${shellQuote(configDir)} ${command}`
+      : `set "CLAUDE_CONFIG_DIR=${configDir}" && ${command}`;
   }
 
   /**
@@ -919,9 +1170,16 @@ export class AccountsService extends EventEmitter {
   async remove(slug: string): Promise<void> {
     await this.mutateRegistry((reg) => {
       reg.accounts = reg.accounts.filter((a) => a.slug !== slug);
-      if (reg.activeSlug === slug) reg.activeSlug = null;
+      this.dropDanglingSelections(reg, [slug]);
     });
     this.emit("changed");
+  }
+
+  private dropDanglingSelections(reg: Registry, removed: readonly string[]): void {
+    if (reg.activeSlug && removed.includes(reg.activeSlug)) reg.activeSlug = null;
+    for (const group of reg.groups ?? []) {
+      if (group.activeSlug && removed.includes(group.activeSlug)) group.activeSlug = null;
+    }
   }
 }
 

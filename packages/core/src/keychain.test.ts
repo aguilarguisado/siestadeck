@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { credentialStoreMock, readFileMock, writeFileMock } = vi.hoisted(() => ({
-  credentialStoreMock: { read: vi.fn(), write: vi.fn() },
+  credentialStoreMock: { read: vi.fn(), write: vi.fn(), remove: vi.fn() },
   readFileMock: vi.fn(),
   writeFileMock: vi.fn(),
 }));
@@ -37,6 +37,8 @@ vi.mock("./platform.js", () => ({
 
 import {
   CLAUDE_KEYCHAIN_SERVICE,
+  claudeKeychainService,
+  clearClaudeCredentials,
   readClaudeCredentials,
   readGenericPassword,
   snapshotClaudeCredentials,
@@ -168,5 +170,42 @@ describe("writeClaudeCredentials", () => {
     platformFlags.isMac = false;
     platformFlags.isWindows = false;
     await expect(writeClaudeCredentials("a", "p")).rejects.toThrow(/not supported/);
+  });
+});
+
+describe("one login per config directory", () => {
+  const dir = "/private/tmp/claude-501/siesta-probe/cfg";
+
+  it("names the entry the way Claude Code 2.1.355 was seen to", () => {
+    // Not computed here on purpose: this pair was checked against the CLI, by
+    // writing the entry and having `claude auth status` find it.
+    expect(claudeKeychainService(dir)).toBe("Claude Code-credentials-1e528a94");
+    expect(claudeKeychainService(null)).toBe("Claude Code-credentials");
+  });
+
+  it("reads, watches, writes and clears a directory's own entry on macOS", async () => {
+    const service = claudeKeychainService(dir);
+    credentialStoreMock.read.mockResolvedValue(JSON.stringify(SAMPLE));
+    await readClaudeCredentials(dir);
+    await snapshotClaudeCredentials(dir);
+    await writeClaudeCredentials("alice", "payload", dir);
+    await clearClaudeCredentials(dir);
+    expect(credentialStoreMock.read.mock.calls).toEqual([[service], [service]]);
+    expect(credentialStoreMock.write).toHaveBeenCalledWith(service, "alice", "payload");
+    expect(credentialStoreMock.remove).toHaveBeenCalledWith(service);
+  });
+
+  it("uses a file inside the directory on Windows", async () => {
+    platformFlags.isMac = false;
+    platformFlags.isWindows = true;
+    readFileMock.mockResolvedValue(JSON.stringify(SAMPLE));
+    await readClaudeCredentials("some-dir");
+    expect(String(readFileMock.mock.calls[0]![0])).toMatch(/^some-dir.\.credentials\.json$/);
+    await expect(clearClaudeCredentials("no-such-dir")).resolves.toBeUndefined();
+  });
+
+  it("refuses to clear anything elsewhere", async () => {
+    platformFlags.isMac = false;
+    await expect(clearClaudeCredentials(dir)).rejects.toThrow(/not supported/);
   });
 });

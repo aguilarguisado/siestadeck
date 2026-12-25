@@ -94,6 +94,7 @@ describe("pickAccounts", () => {
     expect(pick("abc", "a")).toBe("abc+0");
     expect(pick("abcdef", "b")).toBe("abcd+2");
     expect(pick("abcdef", "f")).toBe("abcf+2");
+    // One per group.
     expect(pick("abcdef", "ef")).toBe("abef+2");
     expect(pick("abcdef", "bcdef")).toBe("bcde+2");
   });

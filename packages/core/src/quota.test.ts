@@ -26,6 +26,7 @@ type AccountsMock = EventEmitter & {
   getAccessToken: ReturnType<typeof vi.fn>;
   refreshTokenFor: ReturnType<typeof vi.fn>;
   activeSlug: string | null;
+  activeSlugIn: ReturnType<typeof vi.fn>;
   isActive: ReturnType<typeof vi.fn>;
 };
 
@@ -35,6 +36,7 @@ function makeAccountsMock(): AccountsMock {
   emitter.getAccessToken = vi.fn().mockResolvedValue("tok-1");
   emitter.refreshTokenFor = vi.fn().mockResolvedValue(false);
   Object.defineProperty(emitter, "activeSlug", { configurable: true, get: () => "ada" });
+  emitter.activeSlugIn = vi.fn(() => null);
   emitter.isActive = vi.fn((slug: string) => slug === emitter.activeSlug);
   return emitter;
 }
@@ -948,9 +950,16 @@ describe("markAwake", () => {
 });
 
 describe("several accounts at once", () => {
-  /** ada is the active one. */
+  /** ada (active) and bob in main; cleo the active account of the group "work". */
   function threeAccounts() {
-    accountsMock.list = vi.fn(() => [{ slug: "ada" }, { slug: "bob" }, { slug: "cleo" }]);
+    const rows = [
+      { slug: "ada", group: "main" },
+      { slug: "bob", group: "main" },
+      { slug: "cleo", group: "work" },
+    ];
+    accountsMock.list = vi.fn((group?: string) => rows.filter((r) => group == null || r.group === group));
+    accountsMock.activeSlugIn = vi.fn((group: string) => (group === "work" ? "cleo" : "ada"));
+    accountsMock.isActive = vi.fn((slug: string) => slug !== "bob");
     accountsMock.getAccessToken = vi.fn(async (slug: string) => `tok-${slug}`);
     fetchMock.mockImplementation(async () => okResponse());
     const reg = new QuotaRegistry();
@@ -971,6 +980,7 @@ describe("several accounts at once", () => {
     ["active", ["ada"]],
     ["all", ["ada", "bob", "cleo"]],
     [{ slug: "bob" }, ["bob"]],
+    [{ activeIn: "work" }, ["cleo"]],
     [{ slugs: ["ada", "bob"] }, ["ada", "bob"]],
   ] as const)("polls what %j covers, and nothing else", async (target, slugs) => {
     vi.useFakeTimers();
@@ -1013,8 +1023,21 @@ describe("several accounts at once", () => {
     expect(asked().filter((s) => s === "bob").length).toBeGreaterThan(0);
   });
 
+  it("follows a group's own swaps", async () => {
+    vi.useFakeTimers();
+    const reg = threeAccounts();
+    reg.requestAutoRefresh("work-key", 15 * MIN, { activeIn: "work" });
+    await vi.advanceTimersByTimeAsync(0);
+    accountsMock.activeSlugIn = vi.fn(() => "bob");
+    accountsMock.emit("swapped", "bob");
+    await vi.advanceTimersByTimeAsync(0);
+    asked();
+    await vi.advanceTimersByTimeAsync(15 * MIN + 10_000);
+    expect(asked()).toEqual(["bob"]);
+  });
+
   describe("refreshAll", () => {
-    it("always asks for the account in use, and spares the others while they are fresh", async () => {
+    it("always asks for the accounts in use, and spares the others while they are fresh", async () => {
       vi.useFakeTimers();
       const reg = threeAccounts();
       expect(reg.hasStale(MIN)).toBe(true);
@@ -1023,7 +1046,7 @@ describe("several accounts at once", () => {
       expect(reg.hasStale(MIN)).toBe(false);
       await vi.advanceTimersByTimeAsync(10_000);
       await reg.refreshAll();
-      expect(asked()).toEqual(["ada"]);
+      expect(asked()).toEqual(["ada", "cleo"]);
       await vi.advanceTimersByTimeAsync(MIN);
       expect(reg.hasStale(MIN)).toBe(true);
       await reg.refreshAll();

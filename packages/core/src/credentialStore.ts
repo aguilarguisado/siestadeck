@@ -9,6 +9,8 @@ import { winCredsDir } from "./paths.js";
 export interface CredentialStore {
   read(service: string, account?: string): Promise<string>;
   write(service: string, account: string, password: string): Promise<void>;
+  /** Forget a credential. Succeeds when there was none to begin with. */
+  remove(service: string, account?: string): Promise<void>;
 }
 
 type SpawnResult = { code: number; stdout: string; stderr: string };
@@ -47,6 +49,9 @@ function runCapture(
 
 // ----- macOS Keychain via security(1) -----
 
+/** `errSecItemNotFound`, as `security(1)` reports it. */
+const SECURITY_ITEM_NOT_FOUND = 44;
+
 export const macStore: CredentialStore = {
   async read(service: string, account?: string): Promise<string> {
     const args = account
@@ -65,6 +70,16 @@ export const macStore: CredentialStore = {
       "-w", password,
     ]);
     if (code !== 0) throw new Error(`security exited ${code}: ${stderr.trim()}`);
+  },
+  async remove(service: string, account?: string): Promise<void> {
+    const { code, stderr } = await runCapture("security", [
+      "delete-generic-password",
+      ...(account ? ["-a", account] : []),
+      "-s", service,
+    ]);
+    if (code !== 0 && code !== SECURITY_ITEM_NOT_FOUND) {
+      throw new Error(`security exited ${code}: ${stderr.trim()}`);
+    }
   },
 };
 
@@ -225,6 +240,10 @@ export const winStore: CredentialStore = {
     // read re-decrypts.
     dpapiCache.set(credKey(service, account), { hash: hashOf(cipher), plain: password });
   },
+  async remove(service: string, account?: string): Promise<void> {
+    dpapiCache.delete(credKey(service, account));
+    await fs.rm(credPath(service, account), { force: true });
+  },
 };
 
 export const noopStore: CredentialStore = {
@@ -232,6 +251,9 @@ export const noopStore: CredentialStore = {
     throw new Error(`Credential store not implemented for platform ${process.platform}`);
   },
   async write(): Promise<void> {
+    throw new Error(`Credential store not implemented for platform ${process.platform}`);
+  },
+  async remove(): Promise<void> {
     throw new Error(`Credential store not implemented for platform ${process.platform}`);
   },
 };

@@ -3,7 +3,8 @@ import fs from "node:fs/promises";
 import { open } from "node:fs/promises";
 import path from "node:path";
 
-import { projectsDir as PROJECTS_DIR } from "./paths.js";
+import { allProjectsDirs } from "./claudeDirs.js";
+
 const SCAN_INTERVAL_MS = 5_000;
 const TAIL_BYTES = 64 * 1024;
 const MTIME_WINDOW_MS = 15 * 60_000;
@@ -133,17 +134,20 @@ export class ActiveSessionService extends EventEmitter {
 
   private async scan(): Promise<void> {
     const now = Date.now();
-    let projects: string[];
-    try {
-      projects = await fs.readdir(PROJECTS_DIR);
-    } catch {
-      return;
+    // Every account group keeps its sessions in a folder of its own.
+    const projects: string[] = [];
+    for (const root of allProjectsDirs()) {
+      try {
+        projects.push(...(await fs.readdir(root)).map((name) => path.join(root, name)));
+      } catch {
+        // No sessions there yet.
+      }
     }
+    if (projects.length === 0) return;
 
     const candidates: { file: string; mtimeMs: number; size: number }[] = [];
     await Promise.all(
-      projects.map(async (proj) => {
-        const dir = path.join(PROJECTS_DIR, proj);
+      projects.map(async (dir) => {
         let files: string[];
         try {
           files = await fs.readdir(dir);

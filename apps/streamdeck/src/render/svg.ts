@@ -51,7 +51,7 @@ function labelPillWidth(label: string): number {
 export type AccountTag = {
   name: string;
   color: string;
-  /** Claude Code is signed in to it. Drawn as a white outline, on every tile that names accounts. */
+  /** Its group is signed in to it. Drawn as a white outline, on every tile that names accounts. */
   active?: boolean;
 };
 
@@ -280,7 +280,7 @@ export function renderLoginRequired({ window, label, account }: LoginRequiredPro
 export type AccountsRow = AccountTag & {
   /** 0..1, or null when there is no reading for this window. */
   utilization: number | null;
-  /** The account Claude Code is signed in to. */
+  /** The account its group is signed in to. */
   active: boolean;
   signedOut: boolean;
 };

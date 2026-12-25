@@ -2,16 +2,24 @@ import { describe, expect, it } from "vitest";
 
 import {
   ACCOUNT_PALETTE,
+  accountsIn,
+  activeIn,
   colorForIndex,
   decideCredsSource,
   detectCorruptedStashes,
+  groupOf,
   liveOutranksStash,
+  MAIN_GROUP,
+  pickNextIn,
   pickNextSlug,
+  planMove,
   preferLiveOverStash,
   registryFingerprint,
   sameEmail,
+  setActiveIn,
   SOFT_ACCOUNT_LIMIT,
   stableOrder,
+  type GroupedRegistry,
   type Orderable,
   type StashEntry,
 } from "./accountsPolicy.js";
@@ -433,5 +441,78 @@ describe("registryFingerprint", () => {
     expect(registryFingerprint({ accounts: null, activeSlug: null })).toBe(
       registryFingerprint({ accounts: [], activeSlug: null }),
     );
+  });
+});
+
+describe("account groups", () => {
+  const acct = (slug: string, group?: string) => ({ slug, addedAt: `2026-01-0${slug.length}`, group });
+  const registry = (over: Partial<GroupedRegistry> = {}): GroupedRegistry => ({
+    accounts: [acct("a"), acct("bb"), acct("ccc", "work"), acct("dddd", "work")],
+    activeSlug: "a",
+    groups: [{ id: "work", name: "Work", configDir: "/x", activeSlug: "ccc" }],
+    ...over,
+  });
+
+  it("reads a registry from before groups existed as everyone in main", () => {
+    const old = { accounts: [acct("a"), acct("bb")], activeSlug: "bb" };
+    expect(accountsIn(old, MAIN_GROUP)).toHaveLength(2);
+    expect(activeIn(old, MAIN_GROUP)).toBe("bb");
+    expect(activeIn(old, "work")).toBeNull();
+  });
+
+  it("counts an account whose group is gone as main, rather than losing it", () => {
+    expect(groupOf(registry({ groups: [] }), { group: "work" })).toBe(MAIN_GROUP);
+  });
+
+  it("cycles within one group", () => {
+    expect(pickNextIn(registry(), MAIN_GROUP)).toBe("bb");
+    expect(pickNextIn(registry(), "work")).toBe("dddd");
+  });
+
+  it("sets the selection where it belongs, and nowhere for a group that is gone", () => {
+    const reg = registry();
+    setActiveIn(reg, "work", "dddd");
+    setActiveIn(reg, "ghost", "a");
+    expect([reg.activeSlug, activeIn(reg, "work")]).toEqual(["a", "dddd"]);
+    setActiveIn(reg, MAIN_GROUP, "bb");
+    expect(reg.activeSlug).toBe("bb");
+  });
+
+  it("notices a change of group, name or selection in the fingerprint", () => {
+    const base = registryFingerprint(registry());
+    const moved = registry();
+    moved.accounts[0]!.group = "work";
+    const switched = registry();
+    switched.groups![0]!.activeSlug = "dddd";
+    expect(registryFingerprint(moved)).not.toBe(base);
+    expect(registryFingerprint(switched)).not.toBe(base);
+    expect(registryFingerprint(registry())).toBe(base);
+  });
+
+  describe("planMove", () => {
+    it("moves the group being left on to its next account", () => {
+      expect(planMove(registry(), "a", "work")).toEqual({ ok: true, remaining: "bb" });
+      expect(planMove(registry(), "ccc", MAIN_GROUP)).toEqual({ ok: true, remaining: "dddd" });
+    });
+
+    it("keeps the group on its account when another one leaves", () => {
+      expect(planMove(registry(), "bb", "work")).toEqual({ ok: true, remaining: "a" });
+    });
+
+    it("picks somebody when the group had lost its selection", () => {
+      expect(planMove(registry({ activeSlug: "gone" }), "bb", "work")).toEqual({ ok: true, remaining: "a" });
+    });
+
+    it("lets a group be emptied, but never main", () => {
+      const reg = registry({ accounts: [acct("a"), acct("ccc", "work")] });
+      expect(planMove(reg, "ccc", MAIN_GROUP)).toEqual({ ok: true, remaining: null });
+      expect(planMove(reg, "a", "work")).toMatchObject({ ok: false, reason: expect.stringMatching(/only account/) });
+    });
+
+    it("rejects moves that mean nothing", () => {
+      expect(planMove(registry(), "zz", "work").ok).toBe(false);
+      expect(planMove(registry(), "a", "ghost").ok).toBe(false);
+      expect(planMove(registry(), "a", MAIN_GROUP).ok).toBe(false);
+    });
   });
 });

@@ -13,6 +13,7 @@ vi.mock("./paths.js", () => ({
 }));
 
 const { isClaudeIdle } = await import("./idle.js");
+const { setGroupConfigDirs } = await import("./claudeDirs.js");
 
 const MINUTE = 60_000;
 const THRESHOLD = 20 * MINUTE;
@@ -39,6 +40,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setGroupConfigDirs(() => []);
   await fs.rm(root.current, { recursive: true, force: true });
 });
 
@@ -53,6 +55,14 @@ describe("isClaudeIdle", () => {
     await transcript("main", "a", 30 * MINUTE);
     await transcript("main", "b", 90 * MINUTE);
     expect(await isClaudeIdle(THRESHOLD)).toBe(true);
+  });
+
+  it("counts a session running in another account group", async () => {
+    await transcript("main", "a", 90 * MINUTE);
+    await transcript("work", "b", MINUTE);
+    expect(await isClaudeIdle(THRESHOLD)).toBe(true);
+    setGroupConfigDirs(() => [path.join(root.current, "work")]);
+    expect(await isClaudeIdle(THRESHOLD)).toBe(false);
   });
 
   it("ignores files that are not transcripts, and stray files among the projects", async () => {
