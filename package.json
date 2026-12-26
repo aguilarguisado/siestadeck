@@ -20,6 +20,7 @@
     "check:release": "npm run check:release -w @siesta/streamdeck",
     "desktop": "npm run start -w @siesta/desktop",
     "build:desktop": "npm run build -w @siesta/desktop",
+    "desktop:launcher": "npm run launcher -w @siesta/desktop",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",

@@ -9,7 +9,8 @@ the clock, and a menu with the 7d and Fable windows, a one-click account swap, a
 `app.setName()` because the lock is keyed on the name). A second copy is not a second window
 the user can close — it is a second status item showing the same number with no way to tell
 them apart, a second auto-refresh timer against the same rate limit, and a second writer to
-the account registry.
+the account registry. The copy that finds the lock taken makes the running one open its menu
+(`second-instance`): starting Siesta twice is what someone does who can't find it.
 
 ## Menu rows say what they do
 
@@ -122,7 +123,16 @@ and the Anthropic rate limit. Read the "Sharing a machine with a second app" sec
 ```bash
 npm run desktop         # from the repo root: build + launch
 npm run build:desktop   # bundle only
+npm run desktop:launcher   # put Siesta.app on the Desktop
 ```
+
+- **`Siesta.app` is a launcher, not a package.** `scripts/install-launcher.mjs` writes an
+  AppleScript applet that runs `scripts/launch.sh` from this checkout, by absolute path: move
+  the checkout and it has to be installed again. It replaces only an app with its own bundle id.
+- **`launch.sh` runs with Finder's bare `PATH`**, so it calls Electron by its full path and goes
+  through a login shell only when it has to install or build. It builds only when `dist/` is
+  *missing*; after editing the source, run `npm run build:desktop` or the launcher starts the
+  old bundle. It logs to `~/Library/Logs/siesta.log`.
 
 - **`tsconfig.json` mirrors `../streamdeck/tsconfig.json`'s `rootDir: "../.."` + `paths`
   trick**, and for the same reason: core is consumed as TypeScript *source*, and `rootDir` is

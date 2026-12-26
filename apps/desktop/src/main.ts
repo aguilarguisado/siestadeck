@@ -63,6 +63,9 @@ const AUTO_REFRESH_MS = 15 * 60_000;
  */
 const AUTO_REFRESH_CONSUMER = "menubar";
 
+/** Passed by scripts/launch.sh, which is what the Desktop launcher runs. */
+const OPEN_MENU_FLAG = "--open-menu";
+
 // Module scope: a Tray that goes out of scope can be garbage collected and take
 // the status item with it.
 let tray: Tray | undefined;
@@ -285,7 +288,11 @@ async function start(): Promise<void> {
   quotaRegistry.requestAutoRefresh(AUTO_REFRESH_CONSUMER, AUTO_REFRESH_MS);
   renderTray();
   log.info(`ready — ${accountsService.list().length} account(s), active ${accountsService.activeSlug ?? "none"}`);
-  void quotaRegistry.refresh();
+  // The Desktop launcher passes this. Whoever just double-clicked an icon is
+  // looking at the middle of the screen, not at a new glyph in the menu bar.
+  // Opening the menu refreshes, so it stands in for the refresh below.
+  if (process.argv.includes(OPEN_MENU_FLAG)) void openMenu();
+  else void quotaRegistry.refresh();
 }
 
 // A menu bar app has to be a singleton. A second copy is not a second window
@@ -297,6 +304,12 @@ async function start(): Promise<void> {
 // The lock is keyed on the app name, so this must come after setName(). macOS
 // releases it when the holder exits, including on a crash.
 if (app.requestSingleInstanceLock()) {
+  // Starting it again when it is already running is someone who can't find it.
+  // Electron emits this in the first instance, always after "ready"; the tray
+  // can still be a moment away, and start() opens the menu itself in that case.
+  app.on("second-instance", () => {
+    if (tray) void openMenu();
+  });
   void app.whenReady().then(start);
 } else {
   log.warn("another instance is already running — exiting");

@@ -33,6 +33,7 @@ npm run coverage       # vitest run --coverage (gated at 80% per vitest.config.t
 npm run pack           # create a .streamDeckPlugin distributable
 npm run desktop        # build + launch the macOS menu bar app
 npm run build:desktop  # bundle the menu bar app only (macOS-gated in CI)
+npm run desktop:launcher  # put a double-clickable Siesta.app on the Desktop
 ```
 
 Correctness gates: `npm run coverage` (Vitest, 80%) and `npm run typecheck`. **Note `rollup -c` reports type errors as warnings and still exits 0** — it is not a gate on its own, which is why `typecheck` exists and runs in CI. CI runs both on macOS and Windows.
