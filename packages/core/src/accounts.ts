@@ -24,7 +24,7 @@ import {
 } from "./accountsPolicy.js";
 import { readJsonOr, writeJsonAtomic } from "./atomicJson.js";
 import { log } from "./log.js";
-import { refreshOAuthToken } from "./oauthRefresh.js";
+import { OAuthRefreshRejected, refreshOAuthToken } from "./oauthRefresh.js";
 import { accountsRegistryJson as REGISTRY_PATH } from "./paths.js";
 
 export const PLUGIN_KEYCHAIN_PREFIX = "siestadeck-token";
@@ -41,6 +41,14 @@ export type Account = {
 };
 
 type Registry = { accounts: Account[]; activeSlug: string | null };
+
+/**
+ * How long to wait, in steps, for another process to write down the token it
+ * just won. See `rotatedElsewhere`.
+ */
+const ROTATION_RECHECK_MS = [400, 1_600];
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function slugify(input: string): string {
   return input
@@ -67,6 +75,21 @@ async function writeRegistry(reg: Registry): Promise<void> {
 
 function keychainServiceFor(slug: string): string {
   return `${PLUGIN_KEYCHAIN_PREFIX}-${slug}`;
+}
+
+/** The login in a credential blob, or null. Claude Code can write one without it. */
+function tokenOf(creds: ClaudeCredentials | null | undefined): string | null {
+  return creds?.claudeAiOauth?.accessToken ?? null;
+}
+
+/** The half of `CredsFreshness` that comes from each side of a live/stash pair. */
+function freshnessOf(live: ClaudeCredentials, stash: ClaudeCredentials | null) {
+  return {
+    liveToken: tokenOf(live),
+    liveExpiresAt: live.claudeAiOauth?.expiresAt ?? null,
+    stashToken: tokenOf(stash),
+    stashExpiresAt: stash?.claudeAiOauth?.expiresAt ?? null,
+  };
 }
 
 function describeError(err: unknown): string {
@@ -300,24 +323,25 @@ export class AccountsService extends EventEmitter {
    */
   private async resolveCreds(
     slug: string,
-  ): Promise<{ creds: ClaudeCredentials | null; source: CredsSource | "none" }> {
+    opts: { checkLive?: boolean } = {},
+  ): Promise<{ creds: ClaudeCredentials | null; source: CredsSource | "none"; adopted: boolean }> {
     const acct = this.get(slug);
     // Sample the selection once, alongside the account: `this.registry` is
     // replaced wholesale by any queued mutation, so re-reading the field after
     // the awaits below could mix two different documents into one decision.
-    const activeSlug = this.registry.activeSlug;
+    const isActive = this.registry.activeSlug === slug;
     const stash = await this.readStash(slug);
-    const stashToken = stash?.claudeAiOauth.accessToken ?? null;
+    const stashToken = tokenOf(stash);
 
-    if (slug === activeSlug) {
-      let live: ClaudeCredentials | null = null;
-      try {
-        live = await readClaudeCredentials();
-      } catch {
-        live = null;
-      }
-      if (live) {
-        const liveToken = live.claudeAiOauth.accessToken;
+    if (isActive || opts.checkLive) {
+      const live = await this.readLive();
+      const liveToken = tokenOf(live);
+      // Not selected here, yet possibly the login on file all the same: someone
+      // ran `claude auth login` by hand, and Claude Code has been renewing it
+      // since. Only a live entry that outlives the stash is worth an identity
+      // check, because an older one is a login we have already moved past.
+      const plausible = isActive || (live != null && liveOutranksStash(freshnessOf(live, stash)));
+      if (live && liveToken && plausible) {
         let confirmedLiveEmail: string | null | undefined;
         if (stashToken == null || liveToken !== stashToken) {
           confirmedLiveEmail = await this.resolveEmail(liveToken);
@@ -330,12 +354,35 @@ export class AccountsService extends EventEmitter {
         });
         if (source === "live") {
           await this.mirrorIntoStash(slug, live, stashToken);
-          return { creds: live, source: "live" };
+          return { creds: live, source: "live", adopted: liveToken !== stashToken };
         }
       }
     }
 
-    return { creds: stash, source: stash ? "stash" : "none" };
+    return { creds: stash, source: stash ? "stash" : "none", adopted: false };
+  }
+
+  /** The login Claude Code is using, or null when it can't be read. */
+  private async readLive(): Promise<ClaudeCredentials | null> {
+    try {
+      return await readClaudeCredentials();
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Sign Claude Code in with `creds`, leaving everything in that entry which is
+   * not the account's login where it was — see `ClaudeCredentials`.
+   */
+  private async writeLive(creds: ClaudeCredentials): Promise<void> {
+    const live = await this.readLive();
+    // Swaps used to carry the whole entry along, so a stash can still be holding
+    // MCP sign-ins. Hand them back, unless the entry has newer ones.
+    await writeClaudeCredentials(
+      os.userInfo().username,
+      JSON.stringify({ ...creds, ...live, claudeAiOauth: creds.claudeAiOauth }),
+    );
   }
 
   private async mirrorIntoStash(
@@ -343,7 +390,7 @@ export class AccountsService extends EventEmitter {
     live: ClaudeCredentials,
     stashToken: string | null,
   ): Promise<void> {
-    if (stashToken === live.claudeAiOauth.accessToken) return;
+    if (stashToken === tokenOf(live)) return;
     try {
       await this.stashCreds(slug, live);
     } catch (err) {
@@ -360,15 +407,23 @@ export class AccountsService extends EventEmitter {
    * different account updates the stash alone, so we never clobber the token a
    * running Claude Code is using.
    *
+   * A refresh token can be redeemed once, and we are not the only ones holding
+   * it: the other siesta app reads the same stash, and Claude Code itself holds
+   * the live copy. So the token is only spent when nobody has already done it
+   * for us, and losing the race is not treated as losing the login.
+   *
    * Returns true on success, false otherwise. Failure reasons are logged so
    * the 30-minute auth-expired backoff (`UNAUTHORIZED_BACKOFF_MS`) is never
    * a black box.
    */
   async refreshTokenFor(slug: string): Promise<boolean> {
     if (slug === "__bootstrap__") return false;
-    const { creds, source } = await this.resolveCreds(slug);
+    const { creds, source, adopted } = await this.resolveCreds(slug, { checkLive: true });
     const oauth = creds?.claudeAiOauth;
-    if (!oauth?.refreshToken) {
+    // Claude Code had renewed this login and we had not noticed. The caller
+    // failed with the old token; the one just mirrored may well be good.
+    if (adopted && oauth && (oauth.expiresAt ?? 0) > Date.now()) return true;
+    if (!creds || !oauth?.refreshToken) {
       log().warn(`accounts[${slug}]: refresh skipped — no usable refresh_token`);
       return false;
     }
@@ -376,10 +431,15 @@ export class AccountsService extends EventEmitter {
     try {
       refreshed = await refreshOAuthToken(oauth.refreshToken);
     } catch (err) {
+      if (err instanceof OAuthRefreshRejected && (await this.rotatedElsewhere(slug, oauth.accessToken))) {
+        log().info(`accounts[${slug}]: another process had already renewed this login`);
+        return true;
+      }
       log().warn(`accounts[${slug}]: refresh rejected by Anthropic (${source}): ${describeError(err)}`);
       return false;
     }
     const next: ClaudeCredentials = {
+      ...creds,
       claudeAiOauth: {
         ...oauth,
         accessToken: refreshed.accessToken,
@@ -394,13 +454,33 @@ export class AccountsService extends EventEmitter {
       // account's live credentials that Claude Code is actively using.
       if (source === "live") {
         this.emailMemo.delete(oauth.accessToken);
-        await writeClaudeCredentials(os.userInfo().username, JSON.stringify(next));
+        await this.writeLive(next);
       }
     } catch (err) {
       log().warn(`accounts[${slug}]: refresh write-back failed: ${describeError(err)}`);
       return false;
     }
     return true;
+  }
+
+  /**
+   * Whether the login for `slug` has changed since `spentToken` was read, giving
+   * whoever changed it a moment to finish writing.
+   *
+   * Both siesta apps poll the active account, and both catch up a few seconds after
+   * the machine wakes — which is also when the tokens have expired. They redeem
+   * the same single-use refresh token at the same instant and Anthropic turns
+   * one of them down. For the one turned down, the login isn't lost: it is being
+   * written by the other. Without this check it would show LOG IN for half an
+   * hour on an account that is fine.
+   */
+  private async rotatedElsewhere(slug: string, spentToken: string): Promise<boolean> {
+    for (const wait of ROTATION_RECHECK_MS) {
+      await sleep(wait);
+      const token = tokenOf((await this.resolveCreds(slug, { checkLive: true })).creds);
+      if (token && token !== spentToken) return true;
+    }
+    return false;
   }
 
   /**
@@ -434,18 +514,14 @@ export class AccountsService extends EventEmitter {
     displayName?: string;
     intent: "passive" | "explicit";
   }): Promise<string | null> {
-    let creds;
-    try {
-      creds = await readClaudeCredentials();
-    } catch {
-      return null;
-    }
+    const creds = await this.readLive();
+    if (!creds) return null;
     // Memoized: the Login poll retries a write it could not adopt on every tick,
     // and a dead token must cost one /profile call, not one every two seconds.
     // A transient failure is not memoized, so that retry still reaches the
     // network. `?.`: a blob Claude Code wrote without a login in it is "not a
     // login yet", not a crash.
-    const token = creds.claudeAiOauth?.accessToken;
+    const token = tokenOf(creds);
     const email = token ? await this.resolveEmail(token) : null;
     if (!email) return null;
     this.emailMemo.clear();
@@ -531,7 +607,7 @@ export class AccountsService extends EventEmitter {
       const stash = await this.readStash(acct.slug);
       entries.push({
         slug: acct.slug,
-        token: stash?.claudeAiOauth.accessToken ?? null,
+        token: tokenOf(stash),
         email: acct.email,
       });
     }
@@ -701,14 +777,15 @@ export class AccountsService extends EventEmitter {
   async swap(slug: string): Promise<void> {
     const acct = this.get(slug);
     if (!acct) throw new Error(`Unknown account: ${slug}`);
-    const live = await this.liveCredsIfBetterThanStash(acct);
-    if (live) {
+    const live = await this.readLive();
+    if (live && (await this.liveBeatsStash(live, acct))) {
       // The live entry already *is* this account, and newer — adopt it instead
       // of swapping a retired credential in over the top of it.
       await this.stashCreds(slug, live);
     } else {
-      const raw = await readGenericPassword(keychainServiceFor(slug));
-      await writeClaudeCredentials(os.userInfo().username, raw);
+      const stash = JSON.parse(await readGenericPassword(keychainServiceFor(slug))) as ClaudeCredentials;
+      if (live) await this.rescueLive(live, slug);
+      await this.writeLive(stash);
     }
     this.emailMemo.clear();
     const orphaned = await this.mutateRegistry((reg) => {
@@ -742,36 +819,48 @@ export class AccountsService extends EventEmitter {
   }
 
   /**
-   * The live `Claude Code-credentials` entry when swapping `acct`'s stash in
-   * would be a downgrade — see `preferLiveOverStash` for why a merely-older
-   * stash is in fact a *retired* one. Returns null whenever the stash is the
-   * right thing to write, which is the normal case for every account that isn't
-   * the one Claude Code is currently signed in to.
+   * Whether swapping `acct`'s stash in over `live` would be a downgrade — see
+   * `preferLiveOverStash` for why a merely-older stash is in fact a *retired*
+   * one. False whenever the stash is the right thing to write, which is the
+   * normal case for every account that isn't the one Claude Code is currently
+   * signed in to.
    *
    * A `/profile` lookup is only spent when the live entry could plausibly win
    * (different token, later expiry), and it's memoized per token.
    */
-  private async liveCredsIfBetterThanStash(acct: Account): Promise<ClaudeCredentials | null> {
-    let live: ClaudeCredentials | null;
-    try {
-      live = await readClaudeCredentials();
-    } catch {
-      return null;
-    }
-    const stash = await this.readStash(acct.slug);
-    const liveToken = live.claudeAiOauth.accessToken;
-    const freshness = {
-      liveToken,
-      liveExpiresAt: live.claudeAiOauth.expiresAt ?? null,
-      stashToken: stash?.claudeAiOauth.accessToken ?? null,
-      stashExpiresAt: stash?.claudeAiOauth.expiresAt ?? null,
-    };
+  private async liveBeatsStash(live: ClaudeCredentials, acct: Account): Promise<boolean> {
+    const freshness = freshnessOf(live, await this.readStash(acct.slug));
     // Freshness disqualifies the live entry for free; only then pay for identity.
-    if (!liveOutranksStash(freshness)) return null;
-    const confirmedLiveEmail = await this.resolveEmail(liveToken);
-    return preferLiveOverStash({ ...freshness, confirmedLiveEmail, accountEmail: acct.email })
-      ? live
-      : null;
+    if (!freshness.liveToken || !liveOutranksStash(freshness)) return false;
+    const confirmedLiveEmail = await this.resolveEmail(freshness.liveToken);
+    return preferLiveOverStash({ ...freshness, confirmedLiveEmail, accountEmail: acct.email });
+  }
+
+  /**
+   * Save the login about to be overwritten into its owner's stash, when the
+   * stash is behind it.
+   *
+   * Claude Code renews the live entry on its own, and we only mirror that when
+   * something reads the account. Swapping away inside that gap threw the renewed
+   * login out and kept the retired one, so the account came back as LOG IN the
+   * next time it was wanted.
+   */
+  private async rescueLive(live: ClaudeCredentials, incoming: string): Promise<void> {
+    const token = tokenOf(live);
+    if (!token) return;
+    // The usual case, settled without the network: it is the outgoing account's
+    // login and its stash already has it.
+    const outgoing = this.registry.activeSlug;
+    if (outgoing && tokenOf(await this.readStash(outgoing)) === token) return;
+    const email = await this.resolveEmail(token);
+    if (!email) {
+      log().warn("accounts: could not tell whose login is being replaced (offline?) — it was not saved");
+      return;
+    }
+    const owner = this.registry.accounts.find((a) => sameEmail(a.email, email));
+    if (!owner || owner.slug === incoming) return;
+    if (!liveOutranksStash(freshnessOf(live, await this.readStash(owner.slug)))) return;
+    await this.stashCreds(owner.slug, live);
   }
 
   /**

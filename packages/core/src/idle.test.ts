@@ -1,40 +1,67 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 
-import { isClaudeIdle } from "./idle.js";
+// Real folders rather than a mocked stat: the bug this module had was a wrong
+// belief about what the filesystem reports, which a mock would have repeated.
+const { root } = vi.hoisted(() => ({ root: { current: "" } }));
+vi.mock("./paths.js", () => ({
+  get projectsDir() {
+    return `${root.current}/main/projects`;
+  },
+}));
 
-afterEach(() => {
-  vi.restoreAllMocks();
+const { isClaudeIdle } = await import("./idle.js");
+
+const MINUTE = 60_000;
+const THRESHOLD = 20 * MINUTE;
+
+async function transcript(configDir: string, project: string, ageMs: number, name = "s.jsonl") {
+  const dir = path.join(root.current, configDir, "projects", project);
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, name);
+  await fs.writeFile(file, "{}\n");
+  const at = new Date(Date.now() - ageMs);
+  await fs.utimes(file, at, at);
+}
+
+/** Age every folder, so only the transcripts can say anything is recent. */
+async function ageFolders(configDir: string) {
+  const projects = path.join(root.current, configDir, "projects");
+  const old = new Date(Date.now() - 24 * 60 * MINUTE);
+  for (const p of await fs.readdir(projects)) await fs.utimes(path.join(projects, p), old, old);
+  await fs.utimes(projects, old, old);
+}
+
+beforeEach(async () => {
+  root.current = await fs.mkdtemp(path.join(os.tmpdir(), "siesta-idle-"));
+});
+
+afterEach(async () => {
+  await fs.rm(root.current, { recursive: true, force: true });
 });
 
 describe("isClaudeIdle", () => {
-  it("returns true when the projects dir hasn't been touched within the threshold", async () => {
-    const now = Date.now();
-    vi.spyOn(fs, "stat").mockResolvedValue({ mtimeMs: now - 30 * 60_000 } as Awaited<
-      ReturnType<typeof fs.stat>
-    >);
-    expect(await isClaudeIdle(20 * 60_000)).toBe(true);
+  it("sees work in a project that already existed, whose folders have not changed", async () => {
+    await transcript("main", "old-project", MINUTE);
+    await ageFolders("main");
+    expect(await isClaudeIdle(THRESHOLD)).toBe(false);
   });
 
-  it("returns false when the projects dir has been touched recently", async () => {
-    const now = Date.now();
-    vi.spyOn(fs, "stat").mockResolvedValue({ mtimeMs: now - 60_000 } as Awaited<
-      ReturnType<typeof fs.stat>
-    >);
-    expect(await isClaudeIdle(20 * 60_000)).toBe(false);
+  it("is idle when every transcript is older than the threshold", async () => {
+    await transcript("main", "a", 30 * MINUTE);
+    await transcript("main", "b", 90 * MINUTE);
+    expect(await isClaudeIdle(THRESHOLD)).toBe(true);
   });
 
-  it("returns false (not idle) when stat throws ENOENT — defensive", async () => {
-    vi.spyOn(fs, "stat").mockRejectedValue(Object.assign(new Error("nope"), { code: "ENOENT" }));
-    expect(await isClaudeIdle(20 * 60_000)).toBe(false);
+  it("ignores files that are not transcripts, and stray files among the projects", async () => {
+    await transcript("main", "a", MINUTE, "notes.txt");
+    await fs.writeFile(path.join(root.current, "main", "projects", ".DS_Store"), "");
+    expect(await isClaudeIdle(THRESHOLD)).toBe(true);
   });
 
-  it("treats mtime exactly equal to the threshold as not idle (strict inequality)", async () => {
-    const now = Date.now();
-    vi.spyOn(fs, "stat").mockResolvedValue({ mtimeMs: now - 20 * 60_000 } as Awaited<
-      ReturnType<typeof fs.stat>
-    >);
-    // Date.now() - stat.mtimeMs === thresholdMs → not strictly greater → returns false
-    expect(await isClaudeIdle(20 * 60_000)).toBe(false);
+  it("is not idle when there is no projects folder to judge by", async () => {
+    expect(await isClaudeIdle(THRESHOLD)).toBe(false);
   });
 });

@@ -6,6 +6,12 @@ import { isMac, isWindows } from "./platform.js";
 
 export const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 
+/**
+ * Whatever Claude Code keeps in its credential entry. `claudeAiOauth` is the
+ * account's login. Anything beside it — `mcpOAuth`, the sign-ins of MCP servers
+ * — belongs to the machine's Claude Code, not to the account, so it must survive
+ * a change of account.
+ */
 export type ClaudeCredentials = {
   claudeAiOauth: {
     accessToken: string;
@@ -15,6 +21,7 @@ export type ClaudeCredentials = {
     subscriptionType: "max" | "pro" | string;
     rateLimitTier: string;
   };
+  [other: string]: unknown;
 };
 
 export async function readGenericPassword(

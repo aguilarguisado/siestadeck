@@ -32,6 +32,13 @@ export function mapRefreshResponse(
   };
 }
 
+/** Anthropic answered, and the answer was no — as opposed to never being reached. */
+export class OAuthRefreshRejected extends Error {
+  constructor(readonly status: number) {
+    super(`OAuth refresh failed: HTTP ${status}`);
+  }
+}
+
 export async function refreshOAuthToken(refreshToken: string): Promise<RefreshedTokens> {
   const res = await fetch(OAUTH_TOKEN_ENDPOINT, {
     method: "POST",
@@ -42,7 +49,7 @@ export async function refreshOAuthToken(refreshToken: string): Promise<Refreshed
       client_id: CLAUDE_OAUTH_CLIENT_ID,
     }),
   });
-  if (!res.ok) throw new Error(`OAuth refresh failed: HTTP ${res.status}`);
+  if (!res.ok) throw new OAuthRefreshRejected(res.status);
   const json = (await res.json()) as OAuthRefreshResponse;
   return mapRefreshResponse(json, refreshToken);
 }
