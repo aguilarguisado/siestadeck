@@ -12,12 +12,15 @@
       <option value="specific">Switch to specific account</option>
     </sdpi-select>
   </sdpi-item>
+  <sdpi-item label="Group">
+    <sdpi-select setting="group" datasource="getGroups" default=""></sdpi-select>
+  </sdpi-item>
   <sdpi-item label="Target">
     <sdpi-select setting="targetSlug" datasource="getAccounts"></sdpi-select>
   </sdpi-item>
   <sdpi-item label="">
     <sdpi-textfield-typography>
-      Target is only used in "specific" mode. Cycle mode rotates through saved accounts.
+      Cycle mode rotates through the accounts of one group and leaves the others alone. Target is only used in "specific" mode, and switches the group that account is in. Create groups from the Siesta menu bar app.
     </sdpi-textfield-typography>
   </sdpi-item>
 </body>

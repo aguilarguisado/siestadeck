@@ -3,6 +3,7 @@ import {
   type DidReceiveSettingsEvent,
   type KeyAction,
   type KeyDownEvent,
+  type SendToPluginEvent,
   SingletonAction,
   type WillAppearEvent,
   type WillDisappearEvent,
@@ -10,11 +11,13 @@ import {
 
 import { accountsService, quotaRegistry, type QuotaSnapshot } from "@siesta/core";
 
+import { handleAccountDatasource } from "../piDatasources.js";
 import { toImageUri } from "../render/rasterize.js";
 import type { MeterWindow } from "../render/svg.js";
 import { type AccountsPage, drawAllAccounts, pickAccounts } from "./draw/allAccounts.js";
 
-type Settings = { window?: MeterWindow; page?: AccountsPage };
+/** `group` is a group id; empty or absent means every account. */
+type Settings = { window?: MeterWindow; group?: string; page?: AccountsPage };
 
 type Visible = { action: KeyAction<Settings>; settings: Settings };
 
@@ -67,11 +70,19 @@ export class AllAccounts extends SingletonAction<Settings> {
     void quotaRegistry.refreshAll();
   }
 
+  override async onSendToPlugin(ev: SendToPluginEvent<{ event?: string }, Settings>): Promise<void> {
+    await handleAccountDatasource(ev);
+  }
+
   /** Poll the accounts this key has room for, not the ones it only counts. */
   private keepCurrent({ action: key, settings }: Visible): void {
     if (!this.visible.has(key.id)) return; // gone while its first image was being drawn
-    const { shown } = pickAccounts(accountsService.list(), isActive, settings.page);
+    const { shown } = pickAccounts(this.accountsFor(settings), isActive, settings.page);
     quotaRegistry.requestAutoRefresh(key.id, AUTO_REFRESH_MS, { slugs: shown.map((a) => a.slug) });
+  }
+
+  private accountsFor({ group }: Settings) {
+    return accountsService.list(group || undefined);
   }
 
   private drawAll(): void {
@@ -80,7 +91,7 @@ export class AllAccounts extends SingletonAction<Settings> {
 
   private async draw({ action: key, settings }: Visible): Promise<void> {
     const { svg } = drawAllAccounts({
-      accounts: accountsService.list(),
+      accounts: this.accountsFor(settings),
       snapshotFor: (slug) => quotaRegistry.snapshotFor(slug),
       isActive,
       window: settings.window,

@@ -22,15 +22,26 @@ import type { MenuItemConstructorOptions, NativeImage } from "electron";
 import { accountsService, openTerminalWithCommand, quotaRegistry, setLogger } from "@siesta/core";
 import type { QuotaSnapshot } from "@siesta/core";
 
+import {
+  askSharing,
+  confirmMove,
+  confirmRemove,
+  groupCreated,
+  loginNotSeen,
+  type Message,
+  type Question,
+} from "./confirm.js";
 import { formatPercent } from "./format.js";
 import {
   buildMenuModel,
   namedRows,
   supportsSubtitles,
+  type GroupInput,
   type MenuAction,
   type MenuModel,
   type MenuRow,
 } from "./menuModel.js";
+import { askForText } from "./prompt.js";
 
 const log = {
   info: (m: string) => console.info(`siesta: ${m}`),
@@ -83,10 +94,13 @@ let lastTitle = "";
 
 const SUBTITLES = supportsSubtitles(process.getSystemVersion());
 
+function currentGroups(): GroupInput[] {
+  return accountsService.groups().map((g) => ({ ...g, accounts: accountsService.list(g.id) }));
+}
+
 function currentModel(): MenuModel {
   return buildMenuModel({
-    accounts: accountsService.list(),
-    activeSlug: accountsService.activeSlug,
+    groups: currentGroups(),
     snapshotFor: (slug) => quotaRegistry.snapshotFor(slug),
     now: new Date(),
     subtitles: SUBTITLES,
@@ -111,9 +125,13 @@ function toTemplate(rows: readonly MenuRow[]): MenuItemConstructorOptions[] {
     switch (row.kind) {
       case "separator":
         return { type: "separator" };
+      case "header":
+        return { type: "header", label: row.label };
       case "info":
         // Disabled is macOS's only vocabulary for "a readout, not a button".
         return { label: row.label, enabled: false };
+      case "submenu":
+        return { label: row.label, submenu: toTemplate(row.rows) };
       case "account":
         return {
           type: "checkbox",
@@ -123,7 +141,12 @@ function toTemplate(rows: readonly MenuRow[]): MenuItemConstructorOptions[] {
           click: () => onClick(row.id),
         };
       case "action":
-        return { label: row.label, click: () => onClick(row.id) };
+        return {
+          type: row.checked == null ? "normal" : "checkbox",
+          label: row.label,
+          checked: row.checked,
+          click: () => onClick(row.id),
+        };
     }
   });
 }
@@ -139,7 +162,7 @@ function onClick(id: string): void {
   const action = row.action;
   perform(action).catch((err) => {
     log.error(`${action.type} failed: ${String(err)}`);
-    void sayItFailed(err);
+    void say({ message: "That didn't work", detail: err instanceof Error ? err.message : String(err) }, "error");
   });
 }
 
@@ -154,19 +177,61 @@ async function perform(action: MenuAction): Promise<void> {
     case "login":
       // There is no callback from the flow, so the service polls the keychain
       // every 2s for up to 3 minutes and adopts whatever lands.
-      openTerminalWithCommand(accountsService.loginCommand(action.slug));
-      accountsService.pollForNewLogin();
+      openTerminalWithCommand(accountsService.loginCommand(action.groupId, action.slug));
+      accountsService.pollForNewLogin(undefined, { groupId: action.groupId });
       return;
+    case "openSession":
+      openTerminalWithCommand(accountsService.sessionCommand(action.groupId));
+      return;
+    case "createGroup": {
+      const name = await askForText("New account group", "A name for the group, such as Work:");
+      if (name == null) return;
+      const { options, ...question } = askSharing(name);
+      const choice = await pick(question, options);
+      if (choice == null) return;
+      const share = choice === 0;
+      const { group, command } = await accountsService.createGroup(name, { share });
+      return say(groupCreated(group.name, command, share));
+    }
+    case "moveAccount": {
+      const question = confirmMove(currentGroups(), action.slug, action.groupId);
+      if (!question || !(await ask(question))) return;
+      const { visible } = await accountsService.moveAccount(action.slug, action.groupId);
+      const group = accountsService.groups().find((g) => g.id === action.groupId);
+      if (visible === false && group) return say(loginNotSeen(group.name), "warning");
+      return;
+    }
+    case "removeGroup": {
+      const question = confirmRemove(currentGroups(), action.groupId);
+      if (!question || !(await ask(question))) return;
+      return accountsService.removeGroup(action.groupId);
+    }
     case "quit":
       app.quit();
   }
 }
 
 /** With no window of its own, the app has to come forward or an alert opens behind everything. */
-async function sayItFailed(err: unknown): Promise<void> {
+async function say(text: Message, type: "info" | "warning" | "error" = "info"): Promise<void> {
   app.focus({ steal: true });
-  const detail = err instanceof Error ? err.message : String(err);
-  await dialog.showMessageBox({ type: "error", message: "That didn't work", detail, buttons: ["OK"] });
+  await dialog.showMessageBox({ type, ...text, buttons: ["OK"] });
+}
+
+async function ask({ confirm, ...text }: Question): Promise<boolean> {
+  return (await pick(text, [confirm])) === 0;
+}
+
+/** Which of `options` was chosen; null for a cancel. */
+async function pick(text: Message, options: readonly string[]): Promise<number | null> {
+  app.focus({ steal: true });
+  const { response } = await dialog.showMessageBox({
+    type: "question",
+    ...text,
+    buttons: [...options, "Cancel"],
+    defaultId: 0,
+    cancelId: options.length,
+  });
+  return response === options.length ? null : response;
 }
 
 function syncRegistryFromDisk(reason: string): Promise<void> {

@@ -10,12 +10,13 @@ import {
 } from "@elgato/streamdeck";
 
 import { toImageUri } from "../render/rasterize.js";
-import { accountsService, pickNextSlug } from "@siesta/core";
+import { accountsService, MAIN_GROUP } from "@siesta/core";
 
 import { handleAccountDatasource } from "../piDatasources.js";
 import { drawSwitchAccount } from "./draw/switchAccount.js";
 
-type Settings = { mode?: "next" | "specific"; targetSlug?: string };
+/** `group` is the group a "next" key rotates; empty or absent means the main one. */
+type Settings = { mode?: "next" | "specific"; targetSlug?: string; group?: string };
 
 type Visible = { action: KeyAction<Settings>; settings: Settings };
 
@@ -48,22 +49,17 @@ export class SwitchAccount extends SingletonAction<Settings> {
   }
 
   override async onKeyDown(ev: KeyDownEvent<Settings>): Promise<void> {
-    const accts = accountsService.list();
-    if (accts.length === 0) {
-      await ev.action.showAlert();
-      return;
-    }
     const mode = ev.payload.settings.mode ?? "next";
     let target: string | undefined;
     if (mode === "specific" && ev.payload.settings.targetSlug) {
       target = ev.payload.settings.targetSlug;
     } else {
-      // Round-robin over every saved account, however many there are. Null means
-      // the press is a no-op (one account, already active); the guard below turns
-      // that into a tile flash instead of a silent press.
-      target = pickNextSlug(accts, accountsService.activeSlug) ?? undefined;
+      // Round-robin over every account in the group, however many there are. Null
+      // means the press is a no-op (one account, already active, or none at all);
+      // the guard below turns that into a tile flash instead of a silent press.
+      target = accountsService.nextSlug(ev.payload.settings.group || MAIN_GROUP) ?? undefined;
     }
-    if (!target || target === accountsService.activeSlug) {
+    if (!target || accountsService.isActive(target)) {
       await ev.action.showAlert();
       return;
     }
@@ -80,9 +76,8 @@ export class SwitchAccount extends SingletonAction<Settings> {
   }
 
   private async draw(keyAction: KeyAction<Settings>, settings: Settings): Promise<void> {
-    const active = accountsService.activeSlug
-      ? accountsService.get(accountsService.activeSlug) ?? null
-      : null;
+    const activeSlug = accountsService.activeSlugIn(settings.group || MAIN_GROUP);
+    const active = activeSlug ? accountsService.get(activeSlug) ?? null : null;
     const targetSlug = settings.mode === "specific" ? settings.targetSlug : undefined;
     const target = targetSlug ? accountsService.get(targetSlug) ?? null : null;
     const { svg } = drawSwitchAccount({ active, target, mode: settings.mode });

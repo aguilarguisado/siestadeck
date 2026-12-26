@@ -31,10 +31,11 @@ Please include:
 
 siestadeck handles sensitive material — Anthropic OAuth tokens, account metadata, and shells out to OS-level tooling. Security-relevant areas of the codebase include:
 
-- **Credential storage** — `packages/core/src/keychain.ts`, `packages/core/src/accounts.ts`. Reads/writes macOS Keychain entries; never logs token contents.
+- **Credential storage** — `packages/core/src/keychain.ts`, `packages/core/src/accounts.ts`. Reads/writes macOS Keychain entries, including Claude Code's own entry for each account group; never logs token contents.
 - **OAuth requests** — `packages/core/src/quota.ts`. Sends bearer-authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage`. Two more Anthropic endpoints are used: `https://api.anthropic.com/api/oauth/profile` to confirm whose login a token is (`packages/core/src/accounts.ts`), and `https://console.anthropic.com/v1/oauth/token` to renew an expired one (`packages/core/src/oauthRefresh.ts`). No others are contacted.
-- **Shell-out** — `packages/core/src/terminal.ts`. Uses `osascript` to launch Terminal.app for OAuth login/logout. No untrusted input is interpolated into the script.
-- **Local file reads** — `packages/core/src/activeSession.ts`. Read-only access to `~/.claude/` JSONL session transcripts.
+- **Shell-out** — `packages/core/src/terminal.ts`. Uses `osascript` to launch Terminal.app for OAuth login/logout and for sessions in an account group. No untrusted input is interpolated into the script. `apps/desktop/src/prompt.ts` asks for a group's name the same way, passing its text as arguments.
+- **Account groups** — `packages/core/src/groups.ts`. Creates `~/.claude-<group>` (links to `~/.claude` and a `0600` copy of the MCP server list, or neither if the group was created empty) and the shell script `~/.local/bin/claude-<group>`. The group's id is reduced to letters, digits and dashes, and files siesta did not create are never replaced or deleted.
+- **Local file reads** — `packages/core/src/activeSession.ts`. Read-only access to the JSONL session transcripts in `~/.claude/` and in each account group's directory.
 
 If you find that any of these surfaces leak secrets, accept unsafe input, or interact with unexpected network or filesystem locations, that is in scope.
 

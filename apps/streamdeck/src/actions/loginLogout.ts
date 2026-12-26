@@ -32,7 +32,7 @@ export class LoginLogout extends SingletonAction<Settings> {
       return;
     }
     // login and add-account both spawn `claude auth login` and then poll
-    // the keychain for the resulting credentials, adopting them into the
+    // the main group's keychain entry for the resulting credentials, adopting them into the
     // registry once they change. The displayName is only used when the
     // resulting account is new.
     const displayName = (ev.payload.settings.displayName ?? "").trim() || undefined;

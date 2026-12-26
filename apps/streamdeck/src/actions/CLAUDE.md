@@ -38,14 +38,16 @@ Reference implementation: `quotaMeter.ts`, or `allAccounts.ts` for one without p
 
 Settings are TypeScript types persisted by Stream Deck per-key. They arrive on `onWillAppear`, `onDidReceiveSettings`, and `onKeyDown` events. The Property Inspector HTML in `io.github.aguilarguisado.siestadeck.sdPlugin/pi/<action>.html` defines the form fields; field `name` attributes map to settings keys. PI form values come back as **strings** even for numeric inputs — coerce with `Number()` (see `applyAutoRefresh` in `quotaMeter.ts`).
 
-## PI dropdowns (account pickers)
+## PI dropdowns (account and group pickers)
 
-If your action needs an account dropdown, override `onSendToPlugin` and call `handleAccountDatasource(ev)` from `apps/streamdeck/src/piDatasources.ts`. That handler responds to `event: "getAccounts"` and `event: "getAccountsIncludingActive"` payloads from the PI. The `value`s are a stored format, saved per key by Stream Deck, and `""` always means the default, so an existing key with no setting keeps doing what it did.
+If your action needs an account or group dropdown, override `onSendToPlugin` and call `handleAccountDatasource(ev)` from `apps/streamdeck/src/piDatasources.ts`. Its `DATASOURCES` map is the list of names a PI can ask for. The `value`s are a stored format, saved per key by Stream Deck, and `""` always means the default, so an existing key with no setting keeps doing what it did.
 
 ## Whose quota a key shows
 
-- **`"snapshot"` arrives twice for the active account**, tagged with its slug and again with `slug: null`. A key that can show any account filters on the tag and skips the `null` copy.
-- **Subscribe to `accountsService` `"changed"` too.** A swap changes *whose* numbers a key shows without any new numbers arriving.
+"The active account" is ambiguous once there are groups, since each has one. A key's `account` setting is resolved in `accountChoice.ts` and nowhere else: `slugFor` says which account it means right now, `targetFor` what to ask the registry to keep current.
+
+- **`"snapshot"` arrives twice for main's active account**, tagged with its slug and again with `slug: null`. A key that can show any account filters on the tag and skips the `null` copy.
+- **Subscribe to `accountsService` `"changed"` too.** A swap or a move changes *whose* numbers a key shows without any new numbers arriving.
 - **A pinned key carries its account's name and colour, and a white outline while that account is in use** (`AccountTag.active`). White outline means "in use" on every tile, so keep it for that; an "active account" key looks as it always did.
 - **All Accounts picks its rows in `pickAccounts`** (`draw/allAccounts.ts`), which decides what is drawn and what is polled. By default an account in use always gets a row; the numbered pages stay fixed instead, because on two keys side by side an account moved onto the first would push another off both.
 

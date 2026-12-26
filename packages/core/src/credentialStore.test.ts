@@ -321,3 +321,31 @@ describe("noopStore", () => {
     await expect(noopStore.write("s", "a", "p")).rejects.toThrow(/not implemented/);
   });
 });
+
+describe("remove", () => {
+  it("deletes the entry on macOS, and is content when there was none", async () => {
+    for (const code of [0, 44]) {
+      const proc = nextSpawn();
+      const promise = macStore.remove("svc", "user");
+      proc.emit("close", code);
+      await expect(promise).resolves.toBeUndefined();
+    }
+    expect(spawnMock.mock.calls.at(-1)![1]).toEqual(["delete-generic-password", "-a", "user", "-s", "svc"]);
+  });
+
+  it("reports any other failure", async () => {
+    const proc = nextSpawn();
+    const promise = macStore.remove("svc");
+    proc.stderr.emit("data", "denied");
+    proc.emit("close", 51);
+    await expect(promise).rejects.toThrow(/denied/);
+  });
+
+  it("deletes the encrypted file on Windows, and is content when there was none", async () => {
+    await expect(winStore.remove("svc", "nobody")).resolves.toBeUndefined();
+  });
+
+  it("is unsupported elsewhere", async () => {
+    await expect(noopStore.remove("svc")).rejects.toThrow(/not implemented/);
+  });
+});

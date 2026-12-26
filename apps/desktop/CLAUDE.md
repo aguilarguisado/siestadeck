@@ -1,7 +1,8 @@
 # apps/desktop/ — @siesta/desktop: the macOS menu bar app
 
 The Stream Deck plugin's readout for people without a Stream Deck: live 5h utilisation beside
-the clock, and a menu with every account's quota, a one-click swap, and login.
+the clock, and a menu with every account's quota, a one-click swap, login, and the only UI for
+creating and managing account groups.
 **macOS only** — core and the plugin stay cross-platform, this app does not, so there are no
 `isMac`/`isWindows` branches in here.
 
@@ -14,15 +15,17 @@ the account registry. The copy that finds the lock taken makes the running one o
 
 ## Menu rows say what they do
 
-One clickable row per account: its name, its quota underneath, and a tick on the one
-Claude Code is signed in to. A click swaps to it, or signs in when its login has expired — and then
+One clickable row per account: its name, its quota underneath, and a tick on the one its
+group is signed in to. A click swaps to it, or signs in when its login has expired — and then
 the row says so, because a click has to do what the row reads as. The ticked row does nothing.
 If you add a row, check a stranger could tell whether it is a button.
 
 - **A window the API leaves out is left out of the row** (`formatWindow` returns `""`). The 5h
   window does go missing, for weeks at a time; `5h —` on every line reads as a fault in the app.
-- **The title is the active account**, 5h if there is one, otherwise `7d N%` with its label,
+- **The title is main's active account**, 5h if there is one, otherwise `7d N%` with its label,
   so the two can't be mistaken for each other.
+- **Group headers, "Open session in" and "Log in to ▸" appear from the second group on.**
+  Someone with one account sees a menu with no trace of groups but the "Account groups" item.
 - **`subtitles` picks the layout**: sublabels need macOS 14.4, and older versions get one line.
 - **Opening the menu is the refresh**, which is why there is no Refresh row.
 
@@ -37,9 +40,9 @@ of date, with nothing to suggest it.
 
 Clicks are resolved the other way round: rows carry an `id`, and `onClick(id)` looks the row up
 in a model built *at the time of the click* (`namedRows`), because the other siesta app can sign
-out or remove an account while this menu is open. So a row needs an `id` that names what
-it is about (`account:<slug>`), not where it sits, and it has to be unique (there is a test for
-that).
+out, move or remove an account while this menu is open. So a row needs an `id` that names what
+it is about (`account:<slug>`), not where it sits, and
+it has to be unique in the whole menu, submenus included (there is a test for that).
 
 ## The single most important architectural fact
 
@@ -55,7 +58,9 @@ If you find yourself creating a `BrowserWindow`, you have taken a wrong turn.
 | File | What it is | Coverage |
 |---|---|---|
 | `src/menuModel.ts` | Every decision about which rows exist, what they say, whether they are clickable. Pure function over plain data. | 100%, in the gate |
+| `src/confirm.ts` | What the dialogs say before a move or a removal, and around creating a group. Pure. | 100%, in the gate |
 | `src/format.ts` | Percentages, quota windows and friendly durations. Pure. | 100%, in the gate |
+| `src/prompt.ts` | Asks for a line of text through `osascript`. Electron has no such dialog without a window. Text goes in as arguments, never into the script. | in the gate, `spawn` mocked |
 | `src/main.ts` | Electron glue: Tray, Menu, powerMonitor, service wiring. | **excluded** in `vitest.config.ts` |
 
 `menuModel.ts` is to `main.ts` what `../streamdeck/src/actions/draw/*.ts` is to the action
@@ -79,7 +84,7 @@ Nothing outside `main.ts` may import `electron`.
    its own `"changed"` listener there to re-sync per-account state and re-point the poll
    timer, and `EventEmitter` runs listeners in registration order — going first repaints the
    title from a registry that has not yet heard about the new account.
-5. **`"snapshot"` fires twice for the active account** (`publish` in `quota.ts`) — once
+5. **`"snapshot"` fires twice for main's active account** (`publish` in `quota.ts`) — once
    tagged with its slug, once aliased to `null`. Keep the tagged ones: this app shows every
    account, and only the tag says whose numbers they are.
 6. **Do not start `activeSessionService`.** It tails JSONL files and this app shows no active
@@ -112,7 +117,7 @@ and the Anthropic rate limit. Read the "Sharing a machine with a second app" sec
   the timer is what keeps the *title* honest between opens.
 - **One `requestAutoRefresh("menubar", …, "all")` at startup, and that is the whole wiring.**
   The registry works out which accounts that means every time they change, so nothing here
-  re-arms on a swap or a new login.
+  re-arms on a swap, a move or a new login.
 - **Wake is handled in core.** `markAwake()` clears the coalesce window *and* schedules one
   catch-up when the snapshot has outlived the poll interval — timers do not run while the
   machine sleeps, so an overnight sleep would otherwise leave last night's number in the menu

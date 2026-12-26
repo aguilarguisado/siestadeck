@@ -14,10 +14,12 @@ import { toImageUri } from "../render/rasterize.js";
 import type { MeterWindow } from "../render/svg.js";
 import {
   accountsService,
+  MAIN_GROUP,
   openTerminalWithCommand,
   quotaRegistry,
   type QuotaSnapshot,
 } from "@siesta/core";
+import { slugFor, targetFor, type AccountChoice } from "../accountChoice.js";
 import { handleAccountDatasource } from "../piDatasources.js";
 import { drawQuotaMeter, SIESTA_PHRASES } from "./draw/quotaMeter.js";
 
@@ -25,8 +27,7 @@ type QuotaWindow = MeterWindow;
 
 type QuotaMeterSettings = {
   window?: QuotaWindow;
-  /** The slug of the account to show; empty or absent means whichever is active. */
-  account?: string;
+  account?: AccountChoice;
   autoRefresh?: boolean;
   autoRefreshMinutes?: number | string;
 };
@@ -69,21 +70,23 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
         if (this.slugOf(v.settings) === snap.slug) void this.draw(v);
       }
     });
-    // A swap changes whose numbers a key shows without any new numbers arriving.
+    // A swap, or a move between groups, can change whose numbers a key shows
+    // without any new numbers arriving.
     accountsService.on("changed", () => {
       for (const v of this.visible.values()) void this.draw(v);
     });
   }
 
   private slugOf(settings: QuotaMeterSettings): string | null {
-    return settings.account || accountsService.activeSlug;
+    return slugFor(settings.account, (group) => accountsService.activeSlugIn(group));
   }
 
   private snapshotOf(settings: QuotaMeterSettings): QuotaSnapshot | null {
     // null rather than a slug for the plain "active account" key: it is what
     // also finds the login of someone with no saved accounts yet.
     if (!settings.account) return quotaRegistry.snapshotFor(null) ?? null;
-    return quotaRegistry.snapshotFor(settings.account) ?? null;
+    const slug = this.slugOf(settings);
+    return (slug && quotaRegistry.snapshotFor(slug)) || null;
   }
 
   override async onWillAppear(ev: WillAppearEvent<QuotaMeterSettings>): Promise<void> {
@@ -139,8 +142,7 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
         : settings.autoRefreshMinutes;
     const minutes =
       Number.isFinite(raw) && raw && raw > 0 ? Number(raw) : DEFAULT_AUTO_REFRESH_MINUTES;
-    const target = settings.account ? { slug: settings.account } : "active";
-    quotaRegistry.requestAutoRefresh(consumerId, minutes * 60_000, target);
+    quotaRegistry.requestAutoRefresh(consumerId, minutes * 60_000, targetFor(settings.account));
   }
 
   override async onTitleParametersDidChange(
@@ -176,17 +178,19 @@ export class QuotaMeter extends SingletonAction<QuotaMeterSettings> {
    */
   private async refreshOrLogin(settings: QuotaMeterSettings): Promise<void> {
     const wasLoggedOut = this.snapshotOf(settings)?.cooldownReason === "auth";
-    const slug = settings.account || undefined;
-    const snap = await quotaRegistry.refresh(slug);
+    const slug = settings.account ? this.slugOf(settings) : null;
+    if (settings.account && slug == null) return; // a group nobody is signed in to
+    const snap = await quotaRegistry.refresh(slug ?? undefined);
     if (!wasLoggedOut) return;
     if (snap?.cooldownReason !== "auth") return; // fresh creds landed — no sign-in needed
-    openTerminalWithCommand(accountsService.loginCommand(slug));
-    accountsService.pollForNewLogin();
+    const groupId = slug ? accountsService.groupIdOf(slug) : MAIN_GROUP;
+    openTerminalWithCommand(accountsService.loginCommand(groupId, slug ?? undefined));
+    accountsService.pollForNewLogin(undefined, { groupId });
   }
 
   private async draw(visible: Visible): Promise<void> {
     const snap = this.snapshotOf(visible.settings);
-    const slug = visible.settings.account;
+    const slug = visible.settings.account ? this.slugOf(visible.settings) : null;
     const account = slug ? accountsService.get(slug) : undefined;
     const descentProgress = visible.descentFrame / SIESTA_FRAMES;
     const { svg, cooldownSeconds, resetsInSeconds, isSiesta } = drawQuotaMeter({

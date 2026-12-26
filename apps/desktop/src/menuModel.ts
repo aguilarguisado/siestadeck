@@ -9,7 +9,7 @@
  * Nothing in here may import "electron".
  */
 
-import type { Account, QuotaSnapshot } from "@siesta/core";
+import type { Account, AccountGroup, QuotaSnapshot } from "@siesta/core";
 
 import { formatPercent, formatWait, formatWindow, UNKNOWN } from "./format.js";
 
@@ -21,15 +21,21 @@ import { formatPercent, formatWait, formatWindow, UNKNOWN } from "./format.js";
  */
 export type MenuAction =
   | { type: "swap"; slug: string }
-  | { type: "login"; slug?: string }
+  | { type: "login"; groupId: string; slug?: string }
+  | { type: "openSession"; groupId: string }
+  | { type: "createGroup" }
+  | { type: "moveAccount"; slug: string; groupId: string }
+  | { type: "removeGroup"; groupId: string }
   | { type: "quit" };
 
 export type MenuRow =
   /** A read-only line. Rendered disabled — macOS has no other way to say "not a button". */
   | { kind: "info"; id: string; label: string }
-  /** One account: its name, its quota under it, and a tick if Claude Code is signed in to it. */
+  | { kind: "header"; id: string; label: string }
+  /** One account: its name, its quota under it, and a tick if its group is signed in to it. */
   | { kind: "account"; id: string; label: string; detail?: string; checked: boolean; action?: MenuAction }
-  | { kind: "action"; id: string; label: string; action: MenuAction }
+  | { kind: "action"; id: string; label: string; checked?: boolean; action: MenuAction }
+  | { kind: "submenu"; id: string; label: string; rows: MenuRow[] }
   | { kind: "separator" };
 
 export type NamedRow = Exclude<MenuRow, { kind: "separator" }>;
@@ -40,18 +46,20 @@ export type MenuModel = {
   rows: MenuRow[];
 };
 
+export type GroupInput = AccountGroup & { accounts: readonly Account[] };
+
 export type MenuInput = {
-  accounts: readonly Account[];
-  activeSlug: string | null;
+  /** Every group with its accounts, main first. There is always at least main. */
+  groups: readonly GroupInput[];
   /** `quotaRegistry.snapshotFor(slug)`; undefined before the account's first fetch. */
   snapshotFor: (slug: string) => QuotaSnapshot | undefined;
   /** Passed in rather than read, so the relative times are testable. */
   now: Date;
-  /** Whether this macOS can draw a second line under a menu item. */
+  /** Whether this macOS can draw a second line under a menu item, and headers. */
   subtitles: boolean;
 };
 
-/** macOS 14.4 brought menu item subtitles. */
+/** macOS 14.4 brought menu item subtitles; section headers came with 14. */
 export function supportsSubtitles(systemVersion: string): boolean {
   const [major = 0, minor = 0] = systemVersion.split(".").map(Number);
   return major > 14 || (major === 14 && minor >= 4);
@@ -91,14 +99,14 @@ function detailOf(snapshot: QuotaSnapshot | undefined, now: Date): string {
   return parts.join(" · ");
 }
 
-function accountRow(account: Account, input: MenuInput): MenuRow {
-  const { activeSlug, snapshotFor, now, subtitles } = input;
+function accountRow(account: Account, group: GroupInput, input: MenuInput): MenuRow {
+  const { snapshotFor, now, subtitles } = input;
   const snapshot = snapshotFor(account.slug);
-  const active = account.slug === activeSlug;
+  const active = account.slug === group.activeSlug;
   const detail = detailOf(snapshot, now);
   const action: MenuAction | undefined =
     statusOf(snapshot, now) === "signedOut"
-      ? { type: "login", slug: account.slug }
+      ? { type: "login", groupId: group.id, slug: account.slug }
       : active
         ? undefined // already there; the tick says so
         : { type: "swap", slug: account.slug };
@@ -127,13 +135,95 @@ function titleFor(snapshot: QuotaSnapshot | undefined, now: Date): string {
   return UNKNOWN;
 }
 
-export function buildMenuModel(input: MenuInput): MenuModel {
-  const { accounts, activeSlug, snapshotFor, now } = input;
-  const rows: MenuRow[] = accounts.map((account) => accountRow(account, input));
-  if (rows.length === 0) rows.push({ kind: "info", id: "empty", label: "No accounts yet" });
+/** The accounts themselves. Headed by group only once there is more than one. */
+function accountRows(input: MenuInput): MenuRow[] {
+  const { groups, subtitles } = input;
+  const rows: MenuRow[] = [];
+  for (const group of groups) {
+    if (groups.length > 1) {
+      if (rows.length > 0) rows.push({ kind: "separator" });
+      rows.push({ kind: subtitles ? "header" : "info", id: `group:${group.id}`, label: group.name });
+    }
+    if (group.accounts.length === 0) {
+      rows.push({ kind: "info", id: `empty:${group.id}`, label: "No accounts yet" });
+    }
+    for (const account of group.accounts) rows.push(accountRow(account, group, input));
+  }
+  return rows;
+}
 
+function groupsMenu(groups: readonly GroupInput[]): MenuRow {
+  const rows: MenuRow[] = [
+    { kind: "action", id: "createGroup", label: "New group…", action: { type: "createGroup" } },
+  ];
+  if (groups.length > 1) {
+    const moves = groups.flatMap((from) =>
+      from.accounts.map((account): MenuRow => ({
+        kind: "submenu",
+        id: `move:${account.slug}`,
+        label: `Move ${account.displayName} to`,
+        rows: groups.map((to): MenuRow => ({
+          kind: "action",
+          id: `move:${account.slug}:${to.id}`,
+          label: to.name,
+          checked: to.id === from.id,
+          action: { type: "moveAccount", slug: account.slug, groupId: to.id },
+        })),
+      })),
+    );
+    if (moves.length > 0) rows.push({ kind: "separator" }, ...moves);
+    rows.push({ kind: "separator" });
+    for (const { id, name, isMain } of groups) {
+      if (isMain) continue;
+      rows.push({
+        kind: "action",
+        id: `removeGroup:${id}`,
+        label: `Remove ${name}…`,
+        action: { type: "removeGroup", groupId: id },
+      });
+    }
+  }
+  return { kind: "submenu", id: "groups", label: "Account groups", rows };
+}
+
+export function buildMenuModel(input: MenuInput): MenuModel {
+  const { groups, snapshotFor, now } = input;
+  const main = groups[0];
+  const rows = accountRows(input);
   rows.push({ kind: "separator" });
-  rows.push({ kind: "action", id: "login", label: "Log in to Claude…", action: { type: "login" } });
+
+  if (groups.length > 1) {
+    rows.push({
+      kind: "submenu",
+      id: "openSession",
+      label: "Open session in",
+      rows: groups.map(({ id, name }): MenuRow => ({
+        kind: "action",
+        id: `openSession:${id}`,
+        label: name,
+        action: { type: "openSession", groupId: id },
+      })),
+    });
+    rows.push({
+      kind: "submenu",
+      id: "login",
+      label: "Log in to",
+      rows: groups.map(({ id, name }): MenuRow => ({
+        kind: "action",
+        id: `login:${id}`,
+        label: `${name}…`,
+        action: { type: "login", groupId: id },
+      })),
+    });
+  } else if (main) {
+    rows.push({
+      kind: "action",
+      id: "login",
+      label: "Log in to Claude…",
+      action: { type: "login", groupId: main.id },
+    });
+  }
+  rows.push(groupsMenu(groups));
 
   rows.push({ kind: "separator" });
   // No Refresh row. Opening the menu already is one, and a timer keeps the
@@ -141,17 +231,20 @@ export function buildMenuModel(input: MenuInput): MenuModel {
   // repeat something the click already did, and the 5s floor would swallow it.
   rows.push({ kind: "action", id: "quit", label: "Quit Siesta", action: { type: "quit" } });
 
-  const current = activeSlug != null ? snapshotFor(activeSlug) : undefined;
+  const current = main?.activeSlug != null ? snapshotFor(main.activeSlug) : undefined;
   return { trayTitle: titleFor(current, now), rows };
 }
 
 /**
- * Every row that can be addressed.
+ * Every row that can be addressed, submenus included.
  *
  * For resolving a click, which main.ts does by `id` against the state at the time
  * of the click rather than the state the menu was built from: an account can be
- * signed out or removed by the other siesta app while the menu is open.
+ * signed out, moved or removed by the other siesta app while the menu is open.
  */
 export function namedRows(rows: readonly MenuRow[]): NamedRow[] {
-  return rows.filter((row): row is NamedRow => row.kind !== "separator");
+  return rows.flatMap((row): NamedRow[] => {
+    if (row.kind === "separator") return [];
+    return row.kind === "submenu" ? [row, ...namedRows(row.rows)] : [row];
+  });
 }

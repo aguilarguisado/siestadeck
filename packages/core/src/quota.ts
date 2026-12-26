@@ -40,14 +40,16 @@ const BACKGROUND_FRESH_MS = 60_000;
 /**
  * Which accounts a view wants kept current.
  *
- * `"active"` is whoever Claude Code is signed in to, resolved again on every
- * account change, so the request follows a swap. `slug` and `slugs` name accounts outright, whether or
+ * `"active"` is whoever plain `claude` is signed in to, and `activeIn` the same
+ * for another group. Both are resolved again on every account change, so the
+ * request follows a swap. `slug` and `slugs` name accounts outright, whether or
  * not they are in use.
  */
 export type AutoTarget =
   | "active"
   | "all"
   | { slug: string }
+  | { activeIn: string }
   | { slugs: readonly string[] };
 
 type TokenSource = () => Promise<string>;
@@ -302,7 +304,7 @@ export class QuotaRegistry extends EventEmitter {
 
   /**
    * Bring every account up to date, for a host that shows them side by side:
-   * the account in use always, the others only when what we have is more than a
+   * the accounts in use always, the others only when what we have is more than a
    * minute old. Nobody is spending an account that isn't signed in anywhere, so
    * its numbers barely move, and a menu opened five times in a row should not
    * cost five requests for each.
@@ -444,9 +446,11 @@ export class QuotaRegistry extends EventEmitter {
 
   /** The accounts `target` means right now. */
   private slugsFor(target: AutoTarget): string[] {
-    if (target === "active") return accountsService.activeSlug == null ? [] : [accountsService.activeSlug];
+    const orNone = (slug: string | null): string[] => (slug == null ? [] : [slug]);
+    if (target === "active") return orNone(accountsService.activeSlug);
     if (target === "all") return accountsService.list().map((a) => a.slug);
     if ("slug" in target) return [target.slug];
+    if ("activeIn" in target) return orNone(accountsService.activeSlugIn(target.activeIn));
     return [...target.slugs];
   }
 

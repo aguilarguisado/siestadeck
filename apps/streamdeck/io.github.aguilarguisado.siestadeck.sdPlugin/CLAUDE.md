@@ -31,7 +31,7 @@ Each action's `PropertyInspectorPath` (e.g. `pi/quotaMeter.html`) loads when the
 
 - Use Elgato's `sdpi-components` (`<sdpi-item>`, `<sdpi-select>`, `<sdpi-checkbox>`, etc.).
 - Form field `setting` attributes map to the action's `TSettings` type. Numeric inputs come back as **strings** — coerce with `Number()` in the action.
-- For account dropdowns, set `datasource="getAccounts"` or `datasource="getAccountsIncludingActive"`. Stream Deck dispatches a `sendToPlugin` with `payload.event = "<datasource>"`; the action's `onSendToPlugin` should call `handleAccountDatasource(ev)` from `apps/streamdeck/src/piDatasources.ts:14-35`. The handler replies via `streamDeck.ui.sendToPropertyInspector({ event, items })`.
+- For account and group dropdowns, set `datasource` to one of the names in `DATASOURCES` (`apps/streamdeck/src/piDatasources.ts`). Stream Deck dispatches a `sendToPlugin` with `payload.event = "<datasource>"`; the action's `onSendToPlugin` should call `handleAccountDatasource(ev)` from that same file. The handler replies via `streamDeck.ui.sendToPropertyInspector({ event, items })`.
 
 ## Manifest constraints
 

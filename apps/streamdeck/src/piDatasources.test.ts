@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { sendToPropertyInspector, accountsListMock, activeSlugMock } = vi.hoisted(() => ({
+const { sendToPropertyInspector, accountsListMock, activeSlugMock, groupsMock } = vi.hoisted(() => ({
+  groupsMock: vi.fn(),
   sendToPropertyInspector: vi.fn(async () => undefined),
   accountsListMock: vi.fn(),
   activeSlugMock: vi.fn(),
@@ -16,13 +17,13 @@ vi.mock("@elgato/streamdeck", () => ({
 
 // Mocks the barrel, not the module: piDatasources reaches core through
 // `@siesta/core`, so that is the specifier Vitest has to intercept. The factory
-// only needs `accountsService` — the one symbol the module under test imports.
+// only needs the symbols the module under test, and accountChoice, import.
 vi.mock("@siesta/core", () => ({
+  MAIN_GROUP: "main",
   accountsService: {
     list: accountsListMock,
-    get activeSlug() {
-      return activeSlugMock();
-    },
+    isActive: (slug: string) => slug === activeSlugMock(),
+    groups: groupsMock,
   },
 }));
 
@@ -32,6 +33,7 @@ beforeEach(() => {
   sendToPropertyInspector.mockClear();
   accountsListMock.mockReset();
   activeSlugMock.mockReset();
+  groupsMock.mockReset().mockReturnValue([{ id: "main", name: "Main", isMain: true }]);
 });
 
 afterEach(() => {
@@ -99,5 +101,29 @@ describe("handleAccountDatasource", () => {
     expect(call.event).toBe("getAccountsIncludingActive");
     expect(call.items[0]).toEqual({ value: "", label: "Active account" });
     expect(call.items[1]).toEqual({ value: "only", label: "only" });
+  });
+
+  describe("with a second group", () => {
+    beforeEach(() => {
+      accountsListMock.mockReturnValue([fakeAccount("ada")]);
+      groupsMock.mockReturnValue([
+        { id: "main", name: "Main", isMain: true },
+        { id: "work", name: "Work", isMain: false },
+      ]);
+    });
+
+    it.each([
+      ["getAccountsIncludingActive", ["", "group:work", "ada"]],
+      ["getGroups", ["", "work"]],
+      ["getGroupsIncludingAll", ["", "main", "work"]],
+    ])("answers %s", async (event, values) => {
+      expect(await handleAccountDatasource({ payload: { event } })).toBe(true);
+      const call = sendToPropertyInspector.mock.calls[0] as unknown as [{ items: { value: string }[] }];
+      expect(call[0].items.map((i) => i.value)).toEqual(values);
+    });
+  });
+
+  it("does not mistake an inherited property name for a dropdown", async () => {
+    expect(await handleAccountDatasource({ payload: { event: "toString" } })).toBe(false);
   });
 });
