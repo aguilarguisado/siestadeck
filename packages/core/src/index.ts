@@ -34,7 +34,7 @@ export { setLogger, type Logger } from "./log.js";
 
 // ── services ────────────────────────────────────────────────────────────────
 export { accountsService, AccountsService, type Account } from "./accounts.js";
-export { quotaRegistry, QuotaRegistry } from "./quota.js";
+export { quotaRegistry, QuotaRegistry, type AutoTarget } from "./quota.js";
 export {
   activeSessionService,
   ActiveSessionService,

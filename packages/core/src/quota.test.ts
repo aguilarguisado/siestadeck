@@ -26,6 +26,7 @@ type AccountsMock = EventEmitter & {
   getAccessToken: ReturnType<typeof vi.fn>;
   refreshTokenFor: ReturnType<typeof vi.fn>;
   activeSlug: string | null;
+  isActive: ReturnType<typeof vi.fn>;
 };
 
 function makeAccountsMock(): AccountsMock {
@@ -34,6 +35,7 @@ function makeAccountsMock(): AccountsMock {
   emitter.getAccessToken = vi.fn().mockResolvedValue("tok-1");
   emitter.refreshTokenFor = vi.fn().mockResolvedValue(false);
   Object.defineProperty(emitter, "activeSlug", { configurable: true, get: () => "ada" });
+  emitter.isActive = vi.fn((slug: string) => slug === emitter.activeSlug);
   return emitter;
 }
 
@@ -942,5 +944,119 @@ describe("markAwake", () => {
     reg.markAwake();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("several accounts at once", () => {
+  /** ada is the active one. */
+  function threeAccounts() {
+    accountsMock.list = vi.fn(() => [{ slug: "ada" }, { slug: "bob" }, { slug: "cleo" }]);
+    accountsMock.getAccessToken = vi.fn(async (slug: string) => `tok-${slug}`);
+    fetchMock.mockImplementation(async () => okResponse());
+    const reg = new QuotaRegistry();
+    reg.start();
+    return reg;
+  }
+
+  /** Whose usage was asked for since the last call, in order. */
+  function asked(): string[] {
+    const slugs = fetchMock.mock.calls.map(([, init]) => init.headers.Authorization.replace("Bearer tok-", ""));
+    fetchMock.mockClear();
+    return slugs;
+  }
+
+  const MIN = 60_000;
+
+  it.each([
+    ["active", ["ada"]],
+    ["all", ["ada", "bob", "cleo"]],
+    [{ slug: "bob" }, ["bob"]],
+    [{ slugs: ["ada", "bob"] }, ["ada", "bob"]],
+  ] as const)("polls what %j covers, and nothing else", async (target, slugs) => {
+    vi.useFakeTimers();
+    const reg = threeAccounts();
+    reg.requestAutoRefresh("view", 15 * MIN, target);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked()).toEqual(slugs);
+    // The extra seconds are the spacing between accounts.
+    await vi.advanceTimersByTimeAsync(15 * MIN + 10_000);
+    expect(asked()).toEqual(slugs);
+    reg.releaseAutoRefresh("view");
+    await vi.advanceTimersByTimeAsync(60 * MIN);
+    expect(asked()).toEqual([]);
+  });
+
+  it("spaces the accounts out instead of asking for all of them at once", async () => {
+    vi.useFakeTimers();
+    const reg = threeAccounts();
+    reg.requestAutoRefresh("view", 15 * MIN, "all");
+    await vi.advanceTimersByTimeAsync(0);
+    asked();
+    await vi.advanceTimersByTimeAsync(15 * MIN);
+    expect(asked()).toEqual(["ada"]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(asked()).toEqual(["bob"]);
+  });
+
+  it("gives each account the tightest cadence of the views that cover it", async () => {
+    vi.useFakeTimers();
+    const reg = threeAccounts();
+    reg.requestAutoRefresh("overview", 30 * MIN, "all");
+    reg.requestAutoRefresh("bob-key", 10 * MIN, { slug: "bob" });
+    await vi.advanceTimersByTimeAsync(0);
+    asked();
+    await vi.advanceTimersByTimeAsync(25 * MIN);
+    expect(asked()).toEqual(["bob", "bob"]);
+    // Withdrawing the tight one puts bob back on the overview's, not to sleep.
+    reg.releaseAutoRefresh("bob-key");
+    await vi.advanceTimersByTimeAsync(31 * MIN);
+    expect(asked().filter((s) => s === "bob").length).toBeGreaterThan(0);
+  });
+
+  describe("refreshAll", () => {
+    it("always asks for the account in use, and spares the others while they are fresh", async () => {
+      vi.useFakeTimers();
+      const reg = threeAccounts();
+      expect(reg.hasStale(MIN)).toBe(true);
+      await reg.refreshAll();
+      expect(asked()).toEqual(["ada", "bob", "cleo"]);
+      expect(reg.hasStale(MIN)).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await reg.refreshAll();
+      expect(asked()).toEqual(["ada"]);
+      await vi.advanceTimersByTimeAsync(MIN);
+      expect(reg.hasStale(MIN)).toBe(true);
+      await reg.refreshAll();
+      expect(asked()).toEqual(["ada", "bob", "cleo"]);
+    });
+
+    it("tries an account again straight away when its last answer was an error", async () => {
+      vi.useFakeTimers();
+      const reg = threeAccounts();
+      fetchMock.mockImplementation(async () => errResponse(500));
+      await reg.refreshAll();
+      asked();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await reg.refreshAll();
+      expect(asked()).toContain("bob");
+    });
+  });
+
+  it("does not send a signed-out account back to Anthropic on every swap", async () => {
+    vi.useFakeTimers();
+    const reg = threeAccounts();
+    fetchMock.mockImplementation(async () => errResponse(401));
+    await reg.refresh("bob");
+    asked();
+    accountsMock.emit("changed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked()).toEqual([]);
+    // A different credential on file is what ends it.
+    accountsMock.getAccessToken = vi.fn(async (slug: string) => `tok-${slug}2`);
+    fetchMock.mockImplementation(async () => okResponse());
+    accountsMock.emit("changed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked()).toEqual(["bob2"]);
+    expect(reg.snapshotFor("bob")?.error).toBeUndefined();
   });
 });

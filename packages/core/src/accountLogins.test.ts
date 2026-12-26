@@ -99,6 +99,17 @@ afterEach(async () => {
   await fs.rm(home.current, { recursive: true, force: true });
 });
 
+describe("the command that signs in", () => {
+  it("prefills the account's address, unless it could mean something to a shell", async () => {
+    const odd = { ...account("eve", 2), email: "eve@x.com; rm -rf ~" };
+    const svc = await started({ accounts: [account("ada", 1), odd], activeSlug: "ada" });
+    expect(svc.loginCommand("ada")).toBe("claude auth login --email ada@example.com");
+    expect(svc.loginCommand("eve")).toBe("claude auth login");
+    expect(svc.loginCommand()).toBe("claude auth login");
+    expect(svc.isActive("ada") && !svc.isActive("eve")).toBe(true);
+  });
+});
+
 describe("logins that are not in use", () => {
   it("saves the outgoing login when Claude Code had renewed it", async () => {
     const svc = await threeAccounts();

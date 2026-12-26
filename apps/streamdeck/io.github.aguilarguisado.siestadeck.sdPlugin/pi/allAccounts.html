@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>All Accounts</title>
+  <script src="https://sdpi-components.dev/releases/v4/sdpi-components.js"></script>
+</head>
+<body>
+  <sdpi-item label="Show">
+    <sdpi-select setting="page" default="">
+      <option value="">First four, and any in use</option>
+      <option value="1">1st to 4th</option>
+      <option value="2">5th to 8th</option>
+    </sdpi-select>
+  </sdpi-item>
+  <sdpi-item label="Window">
+    <sdpi-select setting="window" default="7d">
+      <option value="5h">5-hour rolling</option>
+      <option value="7d">7-day rolling</option>
+      <option value="fable">Fable weekly (per-model)</option>
+    </sdpi-select>
+  </sdpi-item>
+  <sdpi-item label="">
+    <sdpi-textfield-typography>
+      Up to four accounts on one key, in the order you added them, with a white outline around the ones in use. Any more are counted at the bottom. To see up to eight, use two of these keys: one on 1st to 4th, the other on 5th to 8th. Two keys also let you see two windows at once, such as the weekly limit and Fable. The key updates itself every 15 minutes while Claude Code is in use, and a press refreshes every account.
+    </sdpi-textfield-typography>
+  </sdpi-item>
+</body>
+</html>

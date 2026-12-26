@@ -260,6 +260,11 @@ export class AccountsService extends EventEmitter {
     return this.registry.activeSlug;
   }
 
+  /** Whether `slug` is the account Claude Code is signed in to. */
+  isActive(slug: string): boolean {
+    return this.registry.activeSlug === slug;
+  }
+
   /** A copy of the account, or undefined. See `list()` for why it is a copy. */
   get(slug: string): Account | undefined {
     const found = this.registry.accounts.find((a) => a.slug === slug);
@@ -467,7 +472,7 @@ export class AccountsService extends EventEmitter {
    * Whether the login for `slug` has changed since `spentToken` was read, giving
    * whoever changed it a moment to finish writing.
    *
-   * Both siesta apps poll the active account, and both catch up a few seconds after
+   * Both siesta apps poll every account, and both catch up a few seconds after
    * the machine wakes — which is also when the tokens have expired. They redeem
    * the same single-use refresh token at the same instant and Anthropic turns
    * one of them down. For the one turned down, the login isn't lost: it is being
@@ -861,6 +866,15 @@ export class AccountsService extends EventEmitter {
     if (!owner || owner.slug === incoming) return;
     if (!liveOutranksStash(freshnessOf(live, await this.readStash(owner.slug)))) return;
     await this.stashCreds(owner.slug, live);
+  }
+
+  /** The shell command that signs Claude Code in, prefilling `slug`'s address if given. */
+  loginCommand(slug?: string): string {
+    const email = slug != null ? this.get(slug)?.email : undefined;
+    // Goes into a terminal, and on Windows there is no quoting worth trusting, so
+    // an address is only passed on when it could not mean anything to a shell.
+    const safe = email != null && /^[\w.+-]+@[\w.-]+$/.test(email);
+    return safe ? `claude auth login --email ${email}` : "claude auth login";
   }
 
   /**

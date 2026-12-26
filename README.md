@@ -18,11 +18,12 @@ siestadeck is a live readout of your Claude Code quota, spend, and active model,
 
 - **Glanceable quota.** See your 5-hour, 7-day, and per-model Fable weekly Max windows without opening a terminal or the Claude app.
 - **Current without being asked.** The numbers keep themselves up to date — every 15 minutes, skipped entirely while you're not using Claude Code, with a hard 5-minute floor, a 5-second throttle on presses, and automatic backoff on `429`. You can turn the background poll off per key and refresh by hand instead.
+- **Every account at a glance.** All your logins' quotas side by side, in the menu or on a single key, so you can see which one has room left without switching to it.
 - **One-press account swap.** Keep your personal and work Claude logins side by side; switch between them instantly from either app, without a browser round-trip.
 
 The plugin is tested on Stream Deck MK.2 (15 keys) on macOS, and designed to also work on XL, +, Mini, Neo, and Pedal. Windows support is in the codebase and CI builds green, but hasn't been validated end-to-end on a physical Windows + Stream Deck setup — community validation welcome. The menu bar app is macOS-only by design.
 
-> **Heads up on the quota endpoint.** The 5h / 7d / Fable weekly numbers come from an undocumented OAuth usage endpoint that Anthropic uses internally. It is aggressively rate-limited and may change without notice. siestadeck never polls it on a tight loop: the background poll is capped at one request every 5 minutes per account, defaults to 15, stops while Claude Code is idle, and backs off on its own if the endpoint pushes back. Using undocumented endpoints is at your own risk — see the [Disclaimer](#disclaimer) below.
+> **Heads up on the quota endpoint.** The 5h / 7d / Fable weekly numbers come from an undocumented OAuth usage endpoint that Anthropic uses internally. It is aggressively rate-limited and may change without notice. siestadeck never polls it on a tight loop: the background poll is capped at one request every 5 minutes per account, covers only the accounts something on screen is showing, defaults to 15, stops while Claude Code is idle, and backs off on its own if the endpoint pushes back. Using undocumented endpoints is at your own risk — see the [Disclaimer](#disclaimer) below.
 
 ## Install
 
@@ -44,23 +45,24 @@ The same readout, in the menu bar — for when the deck isn't there, or isn't yo
 npm run desktop
 ```
 
-Your live 5-hour utilisation sits next to the clock. Click it for the rest:
+Your live 5-hour utilisation sits next to the clock. Click it for every account you've saved:
 
 ```
-5h · 18% · resets in 1h 15m
-7d · 76% · resets in 2d 3h
-Fable · 85% · resets in 2d 3h
+✓ work
+  5h 18% (1h 15m) · 7d 76% (2d 3h) · Fable 85% (2d 3h)
+  home
+  5h 4% (3h 40m) · 7d 12% (5d 1h) · Fable 9% (5d 1h)
 ──────────────────────────────
-Account: work
-Switch to home
 Log in to Claude…
 ──────────────────────────────
 Quit Siesta
 ```
 
-Opening the menu *is* the refresh: the click fires one, and the numbers fill in while you're looking at them. That's why there's no Refresh row — and between opens, the percentage next to the clock keeps itself current on its own.
+The tick is the account Claude Code is signed in to, and the time in brackets is how long until that window resets. **Click another account to switch to it.** If an account's login has expired, its row says so, and clicking it signs you back in. A window Anthropic doesn't report for an account is left out; when that's the 5-hour one, the number next to the clock is the weekly figure instead, labelled `7d`.
 
-**Switch to …** names the login you'll land on and cycles through every saved account, exactly like the Switch Account key. Both apps read the same account registry and the same quota, so you can run them together and either one can drive a switch the other picks up — the menu re-reads the registry every time it opens.
+Opening the menu *is* the refresh: the click fetches first and shows the menu when the answers are in, or after a second and a half at most. That's why there's no Refresh row — and between opens, the percentage next to the clock keeps itself current on its own.
+
+Both apps read the same account registry and the same quota, so you can run them together and either one can drive a switch the other picks up — the menu re-reads the registry every time it opens.
 
 **To open it without a terminal**, put a launcher on your Desktop:
 
@@ -90,13 +92,16 @@ Open Stream Deck — the siestadeck actions appear in the right sidebar under th
 
 ## Actions
 
-siestadeck ships five actions. They appear in the Stream Deck sidebar under their own **siestadeck** category — drag any of them onto a key.
+siestadeck ships six actions. They appear in the Stream Deck sidebar under their own **siestadeck** category — drag any of them onto a key.
 
 <p align="center"><img src="assets/actions-sidebar.png" alt="The siestadeck action category in the Stream Deck sidebar: Quota Meter, Extra Usage, Active Model, Switch Account, Login / Logout" width="240"></p>
 
+<p align="center"><sub>Taken before <b>All Accounts</b> was added.</sub></p>
+
 | Action | What it shows | Press to | PI options |
 |---|---|---|---|
-| **Quota Meter** | Radial 5h, 7d, or Fable weekly quota %, color-coded green/amber/red | Force-refresh the quota | Window, auto-poll on/off + interval |
+| **Quota Meter** | Radial 5h, 7d, or Fable weekly quota %, color-coded green/amber/red — for whichever account is active, or always the same one, with its name on the key and a white frame while it's the one in use | Force-refresh the quota | Account, window, auto-poll on/off + interval |
+| **All Accounts** | Up to four accounts on one key: name, bar and % of the window you pick, with a white outline around the ones in use. With more than four, the ones in use always get a place and the rest are counted; a second key can show the 5th to 8th. Two keys also let you see the weekly limit and Fable side by side | Refresh every account | Which accounts to show, window |
 | **Extra Usage** | Real pay-as-you-go spend billed beyond your Max plan this month, with the monthly cap | Force-refresh the quota | — |
 | **Active Model** | Current model (Opus / Sonnet / Haiku) with version | Cycle the default model | — |
 | **Switch Account** | Active account or "→ next" hint | Cycle or jump to a specific account | Mode, target |
@@ -106,15 +111,15 @@ siestadeck ships five actions. They appear in the Stream Deck sidebar under thei
 
 The quota endpoint is the only piece of siestadeck that talks to Anthropic's servers. Everything else reads from local files. Polling behavior:
 
-- **Default: every 15 minutes, for the account you're actually on.** A key that shows quota keeps itself current while it's on screen and stops asking the moment it isn't. Switch accounts and the poll follows you.
-- **One request when a key first appears**, so a reloaded plugin shows a real number straight away instead of `--%` until the first tick.
+- **Default: every 15 minutes, for the accounts on show.** A key that shows quota keeps itself current while it's on screen and stops asking the moment it isn't. Usually that means the account you're on, and the poll follows you when you switch. A key pinned to one account polls that one, and the All Accounts key and the menu bar app poll every account they show, a couple of seconds apart.
+- **One request per account when a key first appears**, so a reloaded plugin shows a real number straight away instead of `--%` until the first tick.
 - **Nothing at all while you're not using Claude Code.** If no Claude Code session has written anything in 20 minutes, the background tick is skipped — a machine left running overnight makes no requests.
 - **5-minute hard floor.** You can set a longer interval per key in the Property Inspector, or untick auto-refresh and press for it instead. You cannot set it below 5 minutes.
-- **A press is throttled to one request every 5 seconds**, per account, however fast you press. The menu bar app's refresh-on-open lands on the same throttle.
-- **One catch-up after sleep, or when the deck comes back.** Waking the machine, or plugging the Stream Deck back in, schedules a single refresh a few seconds later, and only if what's on screen is older than your interval — timers don't run while a laptop is asleep, and nothing polls while the deck is away, so otherwise the number would sit there stale. A wake and a reconnect arriving together still cost one request.
+- **A press is throttled to one request every 5 seconds**, per account, however fast you press. The menu bar app's refresh-on-open lands on the same throttle, and it — like a press on All Accounts — leaves alone any account that isn't in use and was checked within the last minute.
+- **One catch-up after sleep, or when the deck comes back.** Waking the machine, or plugging the Stream Deck back in, schedules a single refresh per account a few seconds later, and only if what's on screen is older than your interval — timers don't run while a laptop is asleep, and nothing polls while the deck is away, so otherwise the number would sit there stale. A wake and a reconnect arriving together still cost one request each.
 - **Automatic backoff on `429`.** If the endpoint rate-limits you, the plugin backs off (1 → 10 minutes) before trying again, regardless of the configured interval.
 
-In practice this means a few dozen requests on a working day, and none on a day you don't open Claude Code.
+In practice this means a few dozen requests per account on a working day, and next to none on a day you don't open Claude Code.
 
 ## Multi-account setup
 
@@ -133,6 +138,8 @@ Use a **Switch Account** key in cycle mode to rotate through your accounts, or s
 
 There's no limit on how many accounts you can keep. Cycle mode is a round-robin in the order you added them, so with three accounts a key press goes first → second → third → first, and the Property Inspector dropdown lists them in that same order.
 
+In the menu bar app, click the account you want.
+
 > **Please don't use this to share a Claude account with other people.** The Claude Max plan is for individual use; sharing credentials across teammates violates Anthropic's terms. siestadeck is a personal multi-account convenience tool, not a team-sharing workaround.
 
 ## Privacy & data flow
@@ -141,7 +148,7 @@ siestadeck is a local utility. It does not phone home, does not collect analytic
 
 - **Reads** your Claude Code OAuth token from the OS credential store — macOS Keychain entry `Claude Code-credentials`, or on Windows the `claude` CLI's `~/.claude/.credentials.json`. Written by Anthropic's `claude` CLI, not by this plugin.
 - **Reads** `~/.claude/projects/*/*.jsonl` transcripts from your local disk to surface the active model and to tell whether Claude Code is in use.
-- **Sends** authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage` with that token in the `Authorization` header. The response carries your 5h/7d quota, per-model weekly limits (Fable), and your pay-as-you-go extra-usage spend.
+- **Sends** authenticated `GET` requests to `https://api.anthropic.com/api/oauth/usage` with that token in the `Authorization` header. The response carries your 5h/7d quota, per-model weekly limits (Fable), and your pay-as-you-go extra-usage spend. It does this for each account you've saved that something on screen is showing, with that account's own token.
 - **Sends** the same token to `https://api.anthropic.com/api/oauth/profile` to find out which account a login belongs to, and an account's refresh token to `https://console.anthropic.com/v1/oauth/token` to renew a login that has expired. Both are Anthropic's; no other endpoint is contacted.
 - **Writes** per-account credentials so you can switch without re-logging in. macOS: Keychain entries named `siestadeck-token-<slug>`. Windows: DPAPI-encrypted files under `%APPDATA%\siestadeck\creds\` (each blob is encrypted with the Windows user's DPAPI key — only that account can decrypt).
 - **Writes** an account registry containing only display name, email, slug, color, and tier — no tokens. Path: `~/.config/siestadeck/accounts.json` (macOS) or `%APPDATA%\siestadeck\accounts.json` (Windows).
@@ -166,13 +173,14 @@ siestadeck deliberately does **not** ship a guessed-from-tokens cost estimate. F
 | Path | What |
 |---|---|
 | `~/.claude/projects/*/*.jsonl` | Active-session transcripts the Active Model service tails (read-only) |
-| `~/.config/siestadeck/accounts.json` | The plugin's account registry (slug, label, email, color, tier) |
+| `~/.config/siestadeck/accounts.json` | The account registry (slug, label, email, color, tier) |
 | Keychain: `Claude Code-credentials` | Claude Code's own OAuth token (read by the plugin's "active account" poller) |
 | Keychain: `siestadeck-token-<slug>` | The plugin's per-account credential stash |
 
 ## Troubleshooting
 
 - **Quota meter stuck on `--%`** — most likely the macOS Keychain prompt was dismissed. Run `security find-generic-password -s "Claude Code-credentials" -w` in a terminal once, click "Always Allow", then press the Quota Meter key.
+- **A 5h gauge shows `--%` while the 7d one works** — Anthropic isn't reporting a 5-hour window for that account at the moment. Set the key to the 7-day window, or leave it: it fills in by itself if the window comes back.
 - **The number didn't move for a while** — background ticks are skipped while Claude Code has been idle for 20+ minutes, and pressing refreshes at most once every 5 seconds. Press the key once you're working again.
 - **`HTTP 429` in the plugin log** — the OAuth endpoint is aggressively rate-limited. The plugin backs off automatically (1 → 10 minutes); just wait it out, or lengthen the interval in the Quota Meter's Property Inspector.
 - **A new account I added isn't showing up in the PI dropdown** — close and reopen the Property Inspector, or restart the plugin with `npm run restart`.
@@ -204,7 +212,7 @@ apps/streamdeck/     @siesta/streamdeck — this plugin
 apps/desktop/        @siesta/desktop — the macOS menu bar app (macOS only)
   src/main.ts        entry point: the whole app is Electron's main process —
                      a native NSMenu, no renderer, no BrowserWindow, no IPC
-  src/menuModel.ts   pure, tested: snapshot + accounts → menu rows
+  src/menuModel.ts   pure, tested: accounts + snapshots → menu rows
   src/format.ts      pure, tested: percentages and reset countdowns
   scripts/           tray icon rasterizer, and the Desktop launcher (launch.sh)
   assets/tray.svg    menu bar glyph (source of truth for the template icon)

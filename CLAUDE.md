@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-**siesta** — a monorepo whose apps turn Claude Code's local telemetry into a live readout of quota (5h / 7d / per-model Fable weekly Max windows), spend, active model, and a one-press multi-account switcher. Reads from local `~/.claude/` telemetry plus Anthropic's undocumented OAuth `/api/oauth/usage` endpoint, with intelligent rate-limiting. Targets macOS (validated) and Windows (CI builds; not yet validated end-to-end on a physical Windows + Stream Deck setup).
+**siesta** — a monorepo whose apps turn Claude Code's local telemetry into a live readout of quota (5h / 7d / per-model Fable weekly Max windows), spend, active model, for every saved account at once, plus a one-press multi-account switcher. Reads from local `~/.claude/` telemetry plus Anthropic's undocumented OAuth `/api/oauth/usage` endpoint, with intelligent rate-limiting. Targets macOS (validated) and Windows (CI builds; not yet validated end-to-end on a physical Windows + Stream Deck setup).
 
 ```
 packages/core/       @siesta/core — everything that isn't UI
@@ -66,7 +66,7 @@ accountsRegistryJson (paths.ts)             ─┘   (EventEmitter snapshots)
 
 **The single most important rule:** *views are stateless renderers*. They never poll, never fetch, never read files directly. They subscribe to a service snapshot and re-render. All polling, file watching, network calls, rate-limiting, and caching live in `packages/core`.
 
-`apps/streamdeck/src/plugin.ts` is the plugin's entry point: binds the core's log sink, registers the 5 action classes, eagerly starts `accountsService` + `quotaRegistry`, leaves `activeSessionService` lazy (it `acquire()`s on first key appear), and wires device connect/disconnect/wake events to suspend or re-arm work.
+`apps/streamdeck/src/plugin.ts` is the plugin's entry point: binds the core's log sink, registers the 6 action classes, eagerly starts `accountsService` + `quotaRegistry`, leaves `activeSessionService` lazy (it `acquire()`s on first key appear), and wires device connect/disconnect/wake events to suspend or re-arm work.
 
 `apps/desktop/src/main.ts` is the menu bar app's, and does the same job against Electron: binds the log sink, starts the same two services in the same order, re-reads the account registry when the menu is about to open and on wake, and never starts `activeSessionService`. Both hosts run their own singletons — a second app is a second process.
 
@@ -94,6 +94,6 @@ accountsRegistryJson (paths.ts)             ─┘   (EventEmitter snapshots)
 - **`Bundler` module resolution + `.js` import suffixes.** All intra-package imports use `.js` extensions even though sources are `.ts`. Don't strip them — the suffixes keep the source portable. Cross-package imports use the bare specifier `@siesta/core`.
 - **Both apps' `tsconfig.json` set `rootDir: "../.."` on purpose.** It is what widens `@rollup/plugin-typescript`'s file filter to cover `packages/core/src/**`. Narrow it and Rollup reads raw `.ts` and dies with a parse error that names a core file and explains nothing; delete it and TS 6 errors with TS5011.
 - **EventEmitter singletons.** Services export a default singleton (`accountsService`, `quotaRegistry`, `activeSessionService`). Never `new` them in actions.
-- **Snapshot fingerprinting** is used to suppress no-op re-emits (`activeSession.ts:220-222`). Mirror that pattern if you add a new aggregating service.
-- **`unref()` every `setTimeout`/`setInterval`** that should not keep the Node event loop alive (see `quota.ts:454,457,572`, `activeSession.ts:120-121`). The plugin host shuts down cleanly only if no live timers remain.
+- **Snapshot fingerprinting** is used to suppress no-op re-emits (`lastFingerprint` in `activeSession.ts`). Mirror that pattern if you add a new aggregating service.
+- **`unref()` every `setTimeout`/`setInterval`** that should not keep the Node event loop alive (see `armAutoTimer` in `quota.ts`). The plugin host shuts down cleanly only if no live timers remain.
 - **Sans-serif loaded from disk** and handed to resvg-wasm explicitly (`render/rasterize.ts`). The wasm sandbox cannot read system fonts on its own — text-only tiles render blank without this. On macOS we load `Helvetica.ttc`; on Windows `arial.ttf` (falling back to Segoe UI).

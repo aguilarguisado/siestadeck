@@ -17,12 +17,13 @@ Each action in `manifest.json` has a `UUID` that **must** match the `@action({ U
 | Manifest UUID | Class | File |
 |---|---|---|
 | `io.github.aguilarguisado.siestadeck.quota-meter` | `QuotaMeter` | `apps/streamdeck/src/actions/quotaMeter.ts` |
+| `io.github.aguilarguisado.siestadeck.all-accounts` | `AllAccounts` | `apps/streamdeck/src/actions/allAccounts.ts` |
 | `io.github.aguilarguisado.siestadeck.extra-usage` | `ExtraUsage` | `apps/streamdeck/src/actions/extraUsage.ts` |
 | `io.github.aguilarguisado.siestadeck.active-model` | `ActiveModel` | `apps/streamdeck/src/actions/activeModel.ts` |
 | `io.github.aguilarguisado.siestadeck.switch-account` | `SwitchAccount` | `apps/streamdeck/src/actions/switchAccount.ts` |
 | `io.github.aguilarguisado.siestadeck.login-logout` | `LoginLogout` | `apps/streamdeck/src/actions/loginLogout.ts` |
 
-Adding an action requires **all three**: a manifest entry, a class with the matching `@action` UUID, and a `streamDeck.actions.registerAction(...)` call in `apps/streamdeck/src/plugin.ts:33-37`.
+Adding an action requires **all three**: a manifest entry, a class with the matching `@action` UUID, and a `streamDeck.actions.registerAction(...)` call in `apps/streamdeck/src/plugin.ts:34-39`. It also needs its icon: an SVG in `../assets/icons/` *and* an entry in `scripts/build-icons.mjs`, which lists them by name.
 
 ## Property Inspector HTML
 

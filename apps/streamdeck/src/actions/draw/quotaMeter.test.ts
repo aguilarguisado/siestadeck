@@ -163,4 +163,34 @@ describe("drawQuotaMeter", () => {
     const { isSiesta } = drawQuotaMeter({ snap: snapshot({ fiveHour: { utilization: 0.99, resetsAt: null } }) });
     expect(isSiesta).toBe(false);
   });
+
+  it("names the account on every face of a key that shows one in particular", () => {
+    const now = 1_000_000_000_000;
+    const account = { name: "averylongaccountname", color: "#F2C744" };
+    const faces = [
+      snapshot(),
+      snapshot({ fiveHour: { utilization: 1, resetsAt: null } }),
+      snapshot({ cooldownUntil: new Date(now + 60_000), cooldownReason: "auth" }),
+    ];
+    for (const snap of faces) {
+      expect(drawQuotaMeter({ snap, now, account }).svg).toMatch(/fill="#F2C744"[^>]*>averylong/);
+      expect(drawQuotaMeter({ snap, now }).svg).not.toContain("cuenta");
+    }
+  });
+
+  it("frames the whole key while that account is the one in use, on every face", () => {
+    const now = 1_000_000_000_000;
+    const frame = /<rect[^>]*rx="14" fill="none" stroke="#F4F6FA"/;
+    const faces = [
+      snapshot(),
+      snapshot({ fiveHour: { utilization: 1, resetsAt: null } }),
+      snapshot({ cooldownUntil: new Date(now + 60_000), cooldownReason: "auth" }),
+    ];
+    for (const snap of faces) {
+      const draw = (active: boolean) =>
+        drawQuotaMeter({ snap, now, account: { name: "ada", color: "#F2C744", active } }).svg;
+      expect(draw(true)).toMatch(frame);
+      expect(draw(false)).not.toMatch(frame);
+    }
+  });
 });
